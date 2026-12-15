@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
+import cv2
 
 from config.settings import DEFAULT_BLUR_PX, DEFAULT_NOISE, DEFAULT_SEED, ROOT
 from src.agent.task_parser import parse_task
