@@ -1,0 +1,38 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "SEM · Offline measurement",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "cwd": "${workspaceFolder}",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "windows": { "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe" },
+            "args": ["--mode", "mock", "--task", "${input:task}"],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "SEM · Offline tests",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "pytest",
+            "cwd": "${workspaceFolder}",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "windows": { "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe" },
+            "args": ["-q"],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ],
+    "inputs": [
+        {
+            "id": "task",
+            "type": "pickString",
+            "description": "Choose a synthetic measurement",
+            "options": ["width", "diameter", "distance"],
+            "default": "width"
+        }
+    ]
+}
