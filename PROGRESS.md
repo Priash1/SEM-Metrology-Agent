@@ -11,7 +11,7 @@
 - **Beam-energy experiment (gap only):**
   - 5 kV was applied and edge blur fell by 23 %, with no charging.
   - The change was reverted by an absolute saturation rule. That rule was badly designed: the 15 kV baseline frame is itself 4.3 % clipped.
-  - The projected result at 5 kV still fails, at ≈ 3.9 %.
+  - No gap was measured at 5 kV. A model-based estimate (not a measured result) puts the U near 3.9 %, which would still fail.
 - **Decision:** the limitation is documented and we are moving on.
 - **Known limitations:**
   - 4.3 % clipped rims; saturation is not a validation gate.
