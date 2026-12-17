@@ -1,6 +1,10 @@
 # Universal SEM Metrology Agent: Final Project Summary
 
-Microscopy Hackathon 3, Challenge 3.3 · Team Felmi · 17 December 2026
+Microscopy Hackathon 3, Challenge 3.3 · 17 December 2026
+
+**Team Felmi**
+- Priash Chondro Bormon — FH JOANNEUM
+- Niko Koch — Graz University of Technology
 
 ## Goal
 

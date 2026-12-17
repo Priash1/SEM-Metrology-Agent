@@ -1,5 +1,9 @@
 # Two-minute demonstration script
 
+**Team Felmi**
+- Priash Chondro Bormon — FH JOANNEUM
+- Niko Koch — Graz University of Technology
+
 This script uses only saved results from the live unscored sandbox runs of 17 December 2026 (seed 101). No new run is made during recording. The narration is about 240 words, which fits 2:00 at a calm pace.
 
 ## Before recording (off camera)
@@ -34,7 +38,7 @@ sandbox_run_20261217T181005_904 gap rejected 8.727893009002449e-07 4.77 %
 
 | Time | Visual | Narration |
 | --- | --- | --- |
-| 0:00–0:10 | Title card: "Universal SEM Metrology Agent · Team Felmi · Challenge 3.3" | "This is an autonomous SEM metrology agent. It drives the digital twin itself, and it refuses to report a number when the evidence is not good enough." |
+| 0:00–0:10 | Title card: "Universal SEM Metrology Agent · Challenge 3.3 · Team Felmi: Priash Chondro Bormon (FH JOANNEUM), Niko Koch (Graz University of Technology)" | "This is an autonomous SEM metrology agent. It drives the digital twin itself, and it refuses to report a number when the evidence is not good enough." |
 | 0:10–0:25 | `src/microscope/guard.py` (allowlist), then terminal **T1** passing | "Safety is enforced in the HTTP transport. Scored runs, submissions, automatic procedures and foreign sessions are refused before anything is sent. Beam energy is allowed only for one sandbox task, between 3 and 15 kV." |
 | 0:25–0:40 | P `frames/01_survey_initial.png`, then P `03_survey_candidates.png` (green box on the right comb) | "From a 300× survey, the agent ranks periodic structures and selects an interdigitated comb, not the folded spring above it." |
 | 0:40–0:52 | W `focus_history.png` | "Focus and both stigmator axes are optimised manually, with bounded searches and no autofocus." |

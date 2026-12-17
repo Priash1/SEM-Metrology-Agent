@@ -1,5 +1,9 @@
 # Universal SEM Metrology Agent
 
+**Team Felmi**
+- Priash Chondro Bormon — FH JOANNEUM
+- Niko Koch — Graz University of Technology
+
 Microscopy Hackathon 3, Challenge 3.3. An autonomous, **sandbox-only** agent that drives the
 SEM digital twin through the official `semtwin` client and measures MEMS electrode geometry.
 It runs survey → target selection → centring → magnification → manual focus → astigmatism → fresh
