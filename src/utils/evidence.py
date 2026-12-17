@@ -103,14 +103,23 @@ class Evidence:
         method = analysis["primary_method"]
         per = analysis["per_band_px"].get(method, {})
         widths, centers = per.get("widths", []), per.get("centers", [])
-        half_len = max(g["t_halfwidth"] for g in samp["geometry"]) * len(samp["geometry"])
+        t_lo = min(g["t_center"] - g["t_halfwidth"] for g in samp["geometry"])
+        t_hi = max(g["t_center"] + g["t_halfwidth"] for g in samp["geometry"])
         for c, wpx in zip(centers, widths):
             if c is None or wpx is None:
                 continue
             for edge in (c - wpx / 2, c + wpx / 2):
-                p0 = center + (s0 + edge) * normal - half_len * along
-                p1 = center + (s0 + edge) * normal + half_len * along
+                p0 = center + (s0 + edge) * normal + t_lo * along
+                p1 = center + (s0 + edge) * normal + t_hi * along
                 ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="red", lw=0.6)
+        comb = analysis.get("comb")
+        if comb:
+            # Finger overlap actually measured, labelled by attachment side.
+            for i, (c, lab) in enumerate(zip(centers, comb.get("band_labels", ""))):
+                if c is None:
+                    continue
+                q = center + (s0 + c) * normal + t_hi * along
+                ax.text(q[0] + 4, q[1], lab, color="yellow", fontsize=6, va="center")
         q = decision
         val = q["value_m"] if q["value_m"] is not None else q["candidate_value_m"]
         title = (f"{q['quantity']} ({q['selector']}): "

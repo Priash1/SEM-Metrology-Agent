@@ -34,7 +34,7 @@ from src.measurement.profiles import contour_edges
 
 EDGE_METHODS = ("threshold", "gradient", "erf")
 PRIMARY = "gradient"
-ALL_METHODS = EDGE_METHODS + ("contour",)
+ALL_METHODS = EDGE_METHODS + ("contour", "plateau")
 SIGMA_TO_10_90 = 2.5631  # 10-90 % width of an error-function edge, in sigma
 
 
@@ -53,11 +53,15 @@ def _trimmed_mean(values: NDArray, axis: int, valid: NDArray, trim: float = 0.2)
 def sample_profiles(
     image: NDArray, box: tuple[int, int, int, int], angle_deg: float,
     n_strips: int = 5, along_fraction: float = 0.78,
+    along_range: tuple[float, float] | None = None,
+    normal_range: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Rectify the ROI into strips on one common normal coordinate.
 
     Returns s (normal offsets in px, unit step), profiles (strips x len(s)),
-    rectified strip images and their image-space geometry.
+    rectified strip images and their image-space geometry. ``along_range``
+    and ``normal_range`` (offsets from the box centre, px) restrict sampling,
+    e.g. to the overlap of an interdigitated comb.
     """
     x, y, w, h = box
     theta = radians(angle_deg)
@@ -71,6 +75,12 @@ def sample_profiles(
     reach = min((w - 1) / max(abs(normal[0]), 1e-8), (h - 1) / max(abs(normal[1]), 1e-8)) / 2
     s = np.arange(-int(reach), int(reach) + 1, dtype=float)
     t_all = np.arange(count) - (count - 1) / 2
+    if normal_range is not None:
+        s = s[(s >= normal_range[0]) & (s <= normal_range[1])]
+    if along_range is not None:
+        t_all = np.arange(np.ceil(along_range[0]), np.floor(along_range[1]) + 1)
+        if len(t_all) < 5 * n_strips:
+            raise ValueError("ROI has too little support along the bands.")
     native = image.astype(np.float32, copy=False)
     profiles, strips, geometry = [], [], []
     for t in np.array_split(t_all, n_strips):
@@ -109,24 +119,44 @@ def _otsu_levels(values: NDArray) -> tuple[float, float]:
 
 
 def segment_bands(profile: NDArray, smooth_px: float = 1.5) -> tuple[list[tuple[int, int]], float, float]:
-    """Hysteresis segmentation into complete bright bands (index ranges)."""
+    """Hysteresis segmentation into complete bands (index ranges).
+
+    SE images often show each structure as two bright edge rims around a dim
+    interior. Segments separated by a dip that stays clearly above the
+    background are merged into one band; dips that reach the background are
+    gaps. Merging is applied only when both kinds of dip are present.
+    """
     p = gaussian_filter1d(np.asarray(profile, float), smooth_px, mode="nearest")
-    low, high = _otsu_levels(p)
+    low, high = float(np.percentile(p, 10)), float(np.percentile(p, 95))
     if high - low <= 0:
         return [], low, high
-    t_lo, t_hi = low + 0.35 * (high - low), low + 0.65 * (high - low)
+    c = high - low
+    t_lo, t_hi = low + 0.35 * c, low + 0.65 * c
     above = p > t_lo
-    bands, i, n = [], 0, len(p)
+    runs, i, n = [], 0, len(p)
     while i < n:
         if above[i]:
             j = i
             while j + 1 < n and above[j + 1]:
                 j += 1
-            if p[i:j + 1].max() >= t_hi and i > 0 and j < n - 1 and j - i >= 2:
-                bands.append((i, j))
+            if p[i:j + 1].max() >= t_hi:
+                runs.append([i, j])
             i = j + 1
         else:
             i += 1
+    if len(runs) >= 3:
+        dips = np.array([p[a[1]:b[0] + 1].min() for a, b in zip(runs, runs[1:])])
+        floor = dips <= low + 0.10 * c
+        raised = dips >= low + 0.18 * c
+        if floor.mean() >= 0.3 and raised.any():
+            merged = [runs[0]]
+            for k, run in enumerate(runs[1:]):
+                if raised[k]:
+                    merged[-1][1] = run[1]
+                else:
+                    merged.append(run)
+            runs = merged
+    bands = [(a, b) for a, b in runs if a > 0 and b < n - 1 and b - a >= 2]
     return bands, low, high
 
 
@@ -158,8 +188,14 @@ def _erf_model(x, base, amp, x0, sigma):
     return base + amp * 0.5 * (1 + erf((x - x0) / (np.sqrt(2) * np.abs(sigma) + 1e-9)))
 
 
-def _erf_fit(p: NDArray, x0: float, half: float, rising: bool) -> tuple[float, float] | None:
+def _erf_fit(p: NDArray, x0: float, half: float, rising: bool,
+             inner: float | None = None) -> tuple[float, float] | None:
     lo, hi = int(max(0, np.floor(x0 - half))), int(min(len(p) - 1, np.ceil(x0 + half)))
+    if inner is not None:  # outer-flank fit: stop at the rim peak
+        if rising:
+            hi = min(hi, int(np.ceil(inner)))
+        else:
+            lo = max(lo, int(np.floor(inner)))
     if hi - lo < 5:
         return None
     xs = np.arange(lo, hi + 1, dtype=float)
@@ -186,8 +222,9 @@ def locate_edges(profile: NDArray, bands: list[tuple[int, int]], low: float, hig
     p = gaussian_filter1d(np.asarray(profile, float), 0.7, mode="nearest")
     d = gaussian_filter1d(np.asarray(profile, float), 1.0, order=1, mode="nearest")
     n = len(p)
-    out = {m: [] for m in EDGE_METHODS}
-    sigmas = []
+    out = {m: [] for m in EDGE_METHODS + ("plateau",)}
+    sigmas: list[float] = []
+    rims: list[bool] = []
     for j, (i0, i1) in enumerate(bands):
         left_lim = (bands[j - 1][1] + i0) // 2 if j > 0 else max(0, i0 - (i1 - i0))
         right_lim = (i1 + bands[j + 1][0]) // 2 if j + 1 < len(bands) else min(n - 1, i1 + (i1 - i0))
@@ -200,22 +237,41 @@ def locate_edges(profile: NDArray, bands: list[tuple[int, int]], low: float, hig
         for side, (a, b, trough, sign) in {
             "L": (left_lim, mid, trough_l, 1), "R": (right_lim, mid, trough_r, -1),
         }.items():
-            level = 0.5 * (trough + plateau)
-            # Walk from the trough toward the band centre; the last crossing is the edge.
-            x50 = _crossing(p, a, b, level)
-            xg = _gradient_peak(d, a, b, sign)
+            lo_i, hi_i = sorted((a, b))
+            seg = p[lo_i:hi_i + 1]
+            k_peak = lo_i + int(np.argmax(seg)) if len(seg) else mid
+            peak = float(p[k_peak])
+            # SE edge brightening: a rim peak clearly above the interior plateau.
+            rim = (peak - plateau) > 0.25 * max(peak - trough, 1e-12)
+            plateau_level = 0.5 * (trough + plateau)
+            x_plateau = _crossing(p, a, b, plateau_level)
+            if rim:
+                # Outer-flank definitions (trough -> rim peak), consistent with
+                # the maximum-gradient edge; the plateau crossing is reported
+                # separately as an alternative edge definition.
+                level = 0.5 * (trough + peak)
+                x50 = _crossing(p, a, k_peak, level)
+                xg = _gradient_peak(d, a, k_peak, sign)
+            else:
+                level = plateau_level
+                # Walk from the trough toward the band centre; the last crossing is the edge.
+                x50 = x_plateau
+                xg = _gradient_peak(d, a, b, sign)
             half = max(3.0, 0.45 * min(abs(b - a), (i1 - i0)))
-            fit = _erf_fit(p, x50, half, rising=sign > 0) if x50 is not None else None
-            res[side] = (x50, xg, fit)
+            fit = (_erf_fit(p, x50, half, rising=sign > 0, inner=k_peak if rim else None)
+                   if x50 is not None else None)
+            res[side] = (x50, xg, fit, x_plateau)
+            rims.append(rim)
             if fit is not None:
                 sigmas.append(fit[1])
-        for k, m in enumerate(EDGE_METHODS):
+        for k, m in enumerate(EDGE_METHODS + ("plateau",)):
             lv, rv = res["L"][k], res["R"][k]
             if m == "erf":
                 lv = lv[0] if lv else None
                 rv = rv[0] if rv else None
             out[m].append((lv, rv) if lv is not None and rv is not None and lv < rv else None)
-    return {"edges": out, "erf_sigmas": sigmas}
+    return {"edges": out, "erf_sigmas": sigmas,
+            "rim_fraction": float(np.mean(rims)) if rims else 0.0}
 
 
 def _contour_bands(strip: NDArray, polarity: str) -> list[tuple[float, float]]:
@@ -257,7 +313,7 @@ def _populations(values: NDArray, k: int, merge_rel: float = 0.03) -> list[dict[
     groups = []
     for phase in range(k):
         v = values[phase::k]
-        v = v[np.isfinite(v)]
+        v = v[robust_keep(v)]
         if len(v):
             groups.append(list(v))
     groups.sort(key=lambda g: np.median(g))
@@ -285,28 +341,77 @@ def _quantities(edges: list[tuple[float, float] | None]) -> dict[str, Any] | Non
     return {"widths": widths, "gaps": gaps, "centers": centers}
 
 
+def profile_period_px(profile: NDArray, min_period: float = 4.0) -> float | None:
+    """Dominant Fourier period of a profile (edge-independent cross-check).
+
+    Hann window, 8x zero padding, parabolic refinement of the strongest
+    peak between ``min_period`` and a third of the profile length.
+    """
+    p = np.asarray(profile, float)
+    n = len(p)
+    if n < 16:
+        return None
+    p = (p - p.mean()) * np.hanning(n)
+    m = 8 * n
+    spec = np.abs(np.fft.rfft(p, m))
+    f = np.fft.rfftfreq(m)
+    ok = (f >= 3.0 / n) & (f <= 1.0 / min_period)
+    if not ok.any():
+        return None
+    idx = np.flatnonzero(ok)
+    k = idx[int(np.argmax(spec[idx]))]
+    if 0 < k < len(spec) - 1:
+        y0, y1, y2 = np.log(spec[k - 1:k + 2] + 1e-12)
+        den = y0 - 2 * y1 + y2
+        shift = 0.5 * (y0 - y2) / den if den < 0 else 0.0
+    else:
+        shift = 0.0
+    freq = (k + shift) / m
+    return float(1.0 / freq) if freq > 0 else None
+
+
 def analyze_bands(
     image: NDArray, box: tuple[int, int, int, int], angle_deg: float, *,
-    polarity: str = "bright", n_strips: int = 5,
+    polarity: str = "bright", n_strips: int = 7,
+    along_range: tuple[float, float] | None = None,
+    normal_range: tuple[float, float] | None = None,
+    bands_per_unit: int | None = None,
+    bands_s: list[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
-    """Measure every band and gap across ``n_strips`` strips with all methods."""
+    """Measure every band and gap across ``n_strips`` strips with all methods.
+
+    ``bands_per_unit`` imposes the repeat unit when it is known from physical
+    evidence (comb connectivity); the unit inferred from the width/gap
+    sequence is still reported as ``sequence_k``. ``bands_s`` gives the band
+    extents (normal offsets, px) from an independent segmentation, e.g. comb
+    connectivity, instead of intensity hysteresis: a narrow gap between two
+    rimmed fingers looks like a finger's dim interior to the latter.
+    """
     if polarity not in ("bright", "dark"):
         raise ValueError("polarity must be bright or dark")
-    sampled = sample_profiles(image, box, angle_deg, n_strips=n_strips)
+    sampled = sample_profiles(image, box, angle_deg, n_strips=n_strips,
+                              along_range=along_range, normal_range=normal_range)
     sign = 1.0 if polarity == "bright" else -1.0
     profiles = sign * sampled["profiles"]
     pooled = profiles.mean(axis=0)
     bands, low, high = segment_bands(pooled)
+    if bands_s is not None:
+        s_axis = sampled["s"]
+        n = len(s_axis)
+        bands = [(int(round(a - s_axis[0])), int(round(b - s_axis[0]))) for a, b in bands_s]
+        bands = [(a, b) for a, b in bands if a > 0 and b < n - 1 and b - a >= 2]
     if len(bands) < 3:
         raise ValueError("Fewer than three complete bands were resolved.")
     s0 = float(sampled["s"][0])
 
     per_strip = {m: [] for m in ALL_METHODS}
     sigmas: list[float] = []
+    rim_fractions: list[float] = []
     for strip_profile, strip_img in zip(profiles, sampled["strips"]):
         located = locate_edges(strip_profile, bands, low, high)
         sigmas.extend(located["erf_sigmas"])
-        for m in EDGE_METHODS:
+        rim_fractions.append(located["rim_fraction"])
+        for m in EDGE_METHODS + ("plateau",):
             per_strip[m].append(located["edges"][m])
         contours = _contour_bands(sign * strip_img, "bright")
         matched = []
@@ -335,19 +440,37 @@ def analyze_bands(
     primary = methods.get(PRIMARY) or methods.get("threshold")
     if primary is None:
         raise ValueError("Edges could not be located consistently across strips.")
-    k, cell_score = _unit_cell(primary["widths"], primary["gaps"])
+    k_seq, cell_score = _unit_cell(primary["widths"], primary["gaps"])
+    k = bands_per_unit if bands_per_unit else k_seq
 
     summary = {m: _summarize(methods[m], k) if methods[m] else None for m in ALL_METHODS}
     repeat = _strip_repeatability(primary["strip_values"], k)
     sigma = float(np.median(sigmas)) if sigmas else None
-    min_feature = float(np.nanmin(np.r_[primary["widths"], primary["gaps"]]))
+    # Narrowest feature = narrowest population median (a single spurious band
+    # cannot dominate); the raw minimum is reported alongside.
+    prim_summary = summary[PRIMARY] if methods.get(PRIMARY) else summary["threshold"]
+    pops = [p["median_px"] for p in prim_summary["width_populations"] + prim_summary["gap_populations"]]
+    min_feature = float(min(pops)) if pops else float(np.nanmin(np.r_[primary["widths"], primary["gaps"]]))
+    min_feature_raw = float(np.nanmin(np.r_[primary["widths"], primary["gaps"]]))
+    rim_fraction = float(np.mean(rim_fractions)) if rim_fractions else 0.0
+    edge_model = "rim" if rim_fraction > 0.5 else "step"
+    # Methods that estimate the *same* edge definition gate the result; the
+    # others are alternative definitions, reported as a systematic offset.
+    gate = list(EDGE_METHODS) if edge_model == "rim" else list(EDGE_METHODS) + ["contour"]
     return {
         "polarity": polarity,
         "primary_method": PRIMARY if methods.get(PRIMARY) else "threshold",
         "n_bands": len(bands),
         "bands_index": [list(b) for b in bands],
         "s0": s0,
-        "unit_cell": {"bands_per_unit": k, "consistency": cell_score},
+        "unit_cell": {"bands_per_unit": k, "consistency": cell_score, "sequence_k": k_seq,
+                      "source": "imposed" if bands_per_unit else "sequence"},
+        "edge_model": edge_model,
+        "rim_fraction": rim_fraction,
+        "fourier_period_px": profile_period_px(pooled),
+        "gate_methods": gate,
+        "alternative_definitions": [m for m in ALL_METHODS if m not in gate and m != "plateau"]
+                                   + (["plateau"] if edge_model == "rim" else []),
         "methods": summary,
         "per_band_px": {
             m: {kk: [None if not np.isfinite(v) else float(v) for v in methods[m][kk]]
@@ -359,6 +482,9 @@ def analyze_bands(
             "edge_sigma_px": sigma,
             "edge_10_90_px": sigma * SIGMA_TO_10_90 if sigma is not None else None,
             "min_feature_px": min_feature,
+            "min_feature_raw_px": min_feature_raw,
+            "min_width_px": float(min(p["median_px"] for p in prim_summary["width_populations"]))
+                            if prim_summary["width_populations"] else None,
             "profile_contrast": float(high - low),
             "noise_px_level": float(np.median(np.abs(np.diff(pooled, 2))) / 1.4826 / np.sqrt(6)),
             "strips": n_strips,
@@ -367,6 +493,25 @@ def analyze_bands(
         "profiles": {"s": sampled["s"].tolist(), "pooled": (sign * pooled).tolist(),
                      "strips": (sign * profiles).tolist()},
     }
+
+
+def unit_period_fit(centers: NDArray, k: int) -> float | None:
+    """Same-type pitch: Theil-Sen slope of centre vs index, per phase, averaged.
+
+    Pairwise slopes use long baselines, so pixel-quantised edge positions
+    (rasterised rendering, observed on the live sandbox) average out instead
+    of snapping the result to integer lags as a median of single lags does;
+    the median of slopes keeps it robust to an odd displaced band.
+    """
+    slopes = []
+    for phase in range(k):
+        c = np.asarray(centers[phase::k], float)
+        idx = np.flatnonzero(np.isfinite(c))
+        if len(idx) < 2:
+            continue
+        pair = [(c[j] - c[i]) / (j - i) for a, i in enumerate(idx) for j in idx[a + 1:]]
+        slopes.append(float(np.median(pair)))
+    return float(np.mean(slopes)) if slopes else None
 
 
 def _summarize(data: dict[str, Any], k: int | None) -> dict[str, Any]:
@@ -381,22 +526,46 @@ def _summarize(data: dict[str, Any], k: int | None) -> dict[str, Any]:
     unit = k or 1
     out["width_populations"] = _populations(widths, unit)
     out["gap_populations"] = _populations(gaps, unit)
-    lag = centers[unit:] - centers[:-unit]
-    out["unit_period_px"] = float(np.nanmedian(lag)) if np.isfinite(lag).any() else None
+    out["unit_period_px"] = unit_period_fit(centers, unit)
     out["width_band_cv"] = _cv(widths, unit)
     out["gap_band_cv"] = _cv(gaps, unit)
+    out["width_outlier_bands"] = _outliers(widths, unit)
+    out["gap_outlier_bands"] = _outliers(gaps, unit)
     return out
 
 
+def robust_keep(values: NDArray, z: float = 3.5, floor_rel: float = 0.01) -> NDArray:
+    """Boolean mask of inliers: within ``z`` robust SDs (1.4826 MAD) of the median.
+
+    A floor of ``floor_rel`` x median stops a near-zero MAD from rejecting
+    ordinary noise. Non-finite values are never kept.
+    """
+    v = np.asarray(values, float)
+    ok = np.isfinite(v)
+    if ok.sum() < 3:
+        return ok
+    med = np.median(v[ok])
+    mad = 1.4826 * np.median(np.abs(v[ok] - med))
+    return ok & (np.abs(v - med) <= max(z * mad, floor_rel * abs(med)))
+
+
 def _cv(values: NDArray, k: int) -> float | None:
-    """Band-to-band coefficient of variation within each population."""
+    """Band-to-band coefficient of variation within each population (outliers removed)."""
     cvs = []
     for phase in range(k):
         v = values[phase::k]
-        v = v[np.isfinite(v)]
+        v = v[robust_keep(v)]
         if len(v) >= 2:
             cvs.append(np.std(v, ddof=1) / np.mean(v))
     return float(np.max(cvs)) if cvs else None
+
+
+def _outliers(values: NDArray, k: int) -> int:
+    n = 0
+    for phase in range(k):
+        v = values[phase::k]
+        n += int(np.isfinite(v).sum() - robust_keep(v).sum())
+    return n
 
 
 def _strip_repeatability(strips: list[dict[str, Any]], k: int | None) -> dict[str, Any]:
@@ -405,21 +574,24 @@ def _strip_repeatability(strips: list[dict[str, Any]], k: int | None) -> dict[st
     rows = []
     for q in strips:
         w, g, c = q["widths"], q["gaps"], q["centers"]
-        lag = c[unit:] - c[:-unit]
         rows.append({
             "width_px": float(np.nanmedian(w)),
             "gap_min_px": float(min(p["median_px"] for p in _populations(g, unit))),
             "gap_max_px": float(max(p["median_px"] for p in _populations(g, unit))),
             "gap_px": float(np.nanmedian(g)),
             "adjacent_spacing_px": float(np.nanmedian(np.diff(c))),
-            "unit_period_px": float(np.nanmedian(lag)),
+            "unit_period_px": unit_period_fit(c, unit) or float("nan"),
         })
     keys = rows[0].keys() if rows else []
-    return {
-        key: {
-            "values": [r[key] for r in rows],
-            "sd_px": float(np.std([r[key] for r in rows], ddof=1)) if len(rows) > 1 else None,
-            "n": len(rows),
+    out = {}
+    for key in keys:
+        vals = np.array([r[key] for r in rows], float)
+        keep = robust_keep(vals)
+        kept = vals[keep]
+        out[key] = {
+            "values": vals.tolist(),
+            "sd_px": float(np.std(kept, ddof=1)) if len(kept) > 1 else None,
+            "n": int(len(kept)),
+            "rejected_strips": int(len(vals) - len(kept)),
         }
-        for key in keys
-    }
+    return out

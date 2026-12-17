@@ -71,8 +71,9 @@ class StubAdvisor:
     name = "stub"
 
     def select_target(self, candidates: list[dict], spec: dict, image: np.ndarray | None = None) -> dict:
-        best = max(range(len(candidates)), key=lambda i: candidates[i]["score"])
-        return {"candidate": best, "reason": "deterministic: highest periodicity score",
+        key = "rank" if all("rank" in c for c in candidates) else "score"
+        best = max(range(len(candidates)), key=lambda i: candidates[i][key])
+        return {"candidate": best, "reason": f"deterministic: highest {key}",
                 "confidence": "not_assessed", "source": self.name}
 
     def review_evidence(self, summary: dict) -> dict:

@@ -39,7 +39,7 @@ def measure_saved(image: Path, spec: TaskSpec, readouts: Path | None = None,
         result.update(status="rejected", measurement=None, reasons=[str(exc)])
     else:
         decision = decide(analysis, spec.quantity, spec.selector, spec.tolerance_rel,
-                          frame.pixel_size_m, spectral_period_px=region.period_px)
+                          frame.pixel_size_m, spectral_period_px=analysis.get("fourier_period_px"))
         result.update(status=decision["status"], measurement=decision, unit_cell=analysis["unit_cell"],
                       quality=analysis["quality"], reasons=decision["reasons"])
         ev.overlay("overlay", frame, asdict(region), analysis, decision)

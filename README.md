@@ -35,16 +35,23 @@ reads `.env`. The Claude advisor uses `ANTHROPIC_API_KEY` or an `ant auth login`
 | --- | --- | --- |
 | Tests | `python -m pytest -q` | none |
 | **Offline autonomous demo** (synthetic twin) | `python main.py --mode demo --sim-seed 8 --quantity width` | none |
+| Offline demo of an official task spec | `python main.py --mode demo --challenge-json official_challenges.json --task-id um-mems-gap --sim-seed 3` | none |
 | Measure a saved frame | `python main.py --mode measure --image data/raw/<frame>.png --quantity width` | none |
 | **Benchmark** | `python -m src.benchmark --seeds 1 2 4 6 7 9 10 12` | none |
-| **Autonomous sandbox run** | `python main.py --mode sandbox-run --specimen mems --quantity width` | sandbox only |
+| **Autonomous sandbox run** (official MEMS spec, sandbox session) | `python main.py --mode sandbox-run --challenge-json official_challenges.json --task-id um-mems-width` | sandbox only |
+| Same-geometry live comparison (controlled sandbox seed) | add `--sandbox-seed N` to the sandbox run, same N for width, gap and pitch | sandbox only |
+| Reprocess saved live runs offline (selection replay + current measurement code) | `python -m src.agent.reprocess outputs/runs/<sandbox_run_dir> ...` | none |
 | Read-only task discovery | `python main.py --mode discover` | GET only |
 | Legacy Phase-1 modes | `--mode mock`, `--mode saved`, `--mode sandbox`, `--mode list-challenges` | as before |
 
 Common options: `--quantity {width,gap,adjacent_spacing,unit_period}`,
 `--selector {auto,all,min,max}` (which population when there are several; `auto` rejects an
-ambiguous request instead of guessing), `--challenge-json <saved entry>` (build the task spec from an
-official challenge description), `--advisor {none,stub,claude}` (default `stub`, deterministic).
+ambiguous request instead of guessing), `--challenge-json <file>` (a saved challenge entry or the full
+read-only listing; then `--task-id <id>` picks the task and its specimen, tolerance and budget),
+`--accounting {conservative,documented,per_call}` (local action counting; default `conservative`
+= every written key and every wait; `documented` = every written key, waits cost time only, as in
+the official semtwin docs; a server-reported counter always wins if larger),
+`--advisor {none,stub,claude}` (default `stub`, deterministic).
 
 Each run writes `outputs/runs/<run_id>/`:
 
@@ -64,10 +71,10 @@ Each run writes `outputs/runs/<run_id>/`:
 | Layer | Module | Role |
 | --- | --- | --- |
 | Safety | `src/microscope/guard.py` | HTTP allowlist, session ownership, sandbox quota |
-| Budget | `src/microscope/budget.py` | Wall, simulated and server time; conservative action, HTTP and LLM accounting; safety reserve |
+| Budget | `src/microscope/budget.py` | Wall, simulated and server time; conservative/documented action, HTTP and LLM accounting; safety reserve |
+| Optics | `src/control/optics.py` | Band-pass sharpness; bounded early-stopping focus and stigmation searches that check the reserve before every frame |
 | Session | `src/microscope/session.py` | Schema-validated, budgeted writes; reconciles after an ambiguous failure instead of resending |
 | Offline twin | `src/microscope/sim_instrument.py` | Independent synthetic SEM with ground truth (not derived from the competition simulator) |
-| Skills | `src/control/optics.py` | Sharpness metric, depth-of-field-scaled focus sweep, stigmator search, stage-sign calibration |
 | Detection | `src/detection/periodic_roi.py` | Fourier and phase-support periodic ROI finder |
 | Measurement | `src/measurement/electrodes.py` | Band segmentation; threshold, max-gradient and erf edges plus a 2-D contour cross-check; unit-cell and population detection |
 | Decision | `src/measurement/decision.py` | Requested definition, sufficiency checks, internal uncertainty, accept or reject |

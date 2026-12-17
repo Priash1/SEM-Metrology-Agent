@@ -5,7 +5,7 @@ No video has been recorded yet. This is the script and shot list for recording o
 **Prepare** (before recording, not on camera):
 `python main.py --mode demo --sim-seed 8 --quantity width` (about 1 minute). Open the newest
 `outputs/runs/demo_*` folder. For a live take, set `SEMTWIN_URL`/`SEMTWIN_KEY` and use
-`--mode sandbox-run` instead, recording only if the run completes.
+`--mode sandbox-run --challenge-json official_challenges.json --task-id um-mems-width` instead, recording only if the run completes.
 
 | Time | Shot | Narration |
 | --- | --- | --- |

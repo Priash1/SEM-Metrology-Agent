@@ -67,7 +67,8 @@ def _strip_key(quantity: str, selector: str) -> str:
 
 def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel: float,
            pixel_m: float, frames: list[dict[str, Any]] | None = None,
-           spectral_period_px: float | None = None) -> dict[str, Any]:
+           spectral_period_px: float | None = None,
+           expected_bands_per_unit: int | None = None) -> dict[str, Any]:
     """Return a structured, SI-unit decision for one requested quantity."""
     if quantity not in QUANTITIES:
         raise ValueError(f"Unsupported quantity {quantity!r}.")
@@ -104,6 +105,15 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
             suggestions.append("clarify_definition")
 
     min_feature = quality["min_feature_px"]
+    comb = analysis.get("comb")
+    if comb is not None and quantity == "unit_period" and quality.get("min_width_px"):
+        # Same-type pitch on a connectivity-identified comb: each centre is set
+        # by the two edges of its own finger, so the sampling requirement is on
+        # the finger width. A narrow gap only has to separate the fingers
+        # (guaranteed by the connectivity labels); any bias of the edges facing
+        # it is identical for every finger of one type and cancels in the
+        # same-type difference.
+        min_feature = quality["min_width_px"]
     check("sampling_min_feature_px", min_feature >= 8, round(min_feature, 2), 8,
           "Too few pixels across the narrowest feature.", "zoom_in")
     e1090 = quality.get("edge_10_90_px")
@@ -115,14 +125,35 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
           "Fewer than four complete bands.", "zoom_out")
     check("unit_cell_identified", k is not None, k, "1..4",
           "Band sequence is irregular; no repeat unit identified.", "reacquire")
+    if comb is not None:
+        check("connectivity_labels_consistent", bool(comb.get("labels_consistent")),
+              comb.get("band_labels"), "alternating L/R",
+              "Measured bands do not alternate between the two attachment sides "
+              "(moving/fixed fingers not separated).", "zoom_in")
+    if expected_bands_per_unit is not None and k is not None:
+        # Task semantics: e.g. an interdigitated comb has moving + fixed
+        # fingers (2 band types per repeat). A different repeat means the
+        # wrong structure (k smaller) or merged/split bands (k larger).
+        check("structure_matches_task", k == expected_bands_per_unit, k, expected_bands_per_unit,
+              f"Repeat unit has {k} band type(s); the task defines {expected_bands_per_unit} "
+              "(wrong structure, or bands merged/split at this resolution).",
+              "zoom_in" if k > expected_bands_per_unit else "reselect_target")
 
     method_values: dict[str, float | None] = {}
     for name, summary in methods.items():
         method_values[name] = _method_value(summary, quantity, selector, tol)[0]
 
     agreement = None
+    gate = analysis.get("gate_methods") or list(method_values)
+    alternatives = {}
     if value_px is not None:
-        others = [v for n, v in method_values.items() if n != primary_name and v is not None]
+        others = [v for n, v in method_values.items()
+                  if n != primary_name and n in gate and v is not None]
+        # Alternative edge definitions (e.g. plateau-referenced edges on
+        # rim-dominated SE profiles) measure a different quantity; their
+        # offset is reported as an unvalidated systematic, not averaged in.
+        alternatives = {n: (v - value_px) / value_px for n, v in method_values.items()
+                        if n in (analysis.get("alternative_definitions") or []) and v is not None}
         if others:
             agreement = max(abs(v - value_px) for v in others) / value_px
             check("edge_definition_agreement_rel", agreement <= tol, round(agreement, 5), tol,
@@ -146,7 +177,27 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
             check("band_to_band_cv", band_cv is not None and band_cv <= max(3 * tol, 0.05),
                   None if band_cv is None else round(band_cv, 4), max(3 * tol, 0.05),
                   "Individual bands of one population differ strongly.", "reacquire")
+            out_key = "width_outlier_bands" if quantity == "width" else "gap_outlier_bands"
+            n_key = "n_widths" if quantity == "width" else "n_gaps"
+            n_out, n_all = summary.get(out_key, 0), max(1, summary.get(n_key, 1))
+            # Robust aggregation may drop a few irregular bands (e.g. at a
+            # junction), but never a large share of the evidence.
+            check("outlier_band_fraction", n_out / n_all <= 0.25, f"{n_out}/{n_all}", 0.25,
+                  "Too many irregular bands were excluded as outliers.", "reacquire")
 
+        pcc = analysis.get("pitch_cross_check")
+        if pcc is not None and quantity == "unit_period":
+            # Independent pitch estimators on the same overlap profile: the
+            # autocorrelation peak (no edges at all) and each finger
+            # population on its own (moving vs fixed, from connectivity).
+            acf = pcc.get("acf_rel_diff")
+            check("pitch_autocorrelation_agreement_rel", acf is not None and abs(acf) <= tol / 2,
+                  None if acf is None else round(acf, 5), tol / 2,
+                  "Autocorrelation and edge-centre pitch disagree.", "reacquire")
+            lr = pcc.get("L_vs_R_rel_diff")
+            check("pitch_same_type_populations_agree_rel", lr is not None and abs(lr) <= tol / 2,
+                  None if lr is None else round(lr, 5), tol / 2,
+                  "Moving and fixed finger populations give different pitches.", "reacquire")
         unit = summary.get("unit_period_px")
         if unit and k and spectral_period_px:
             # Independent check: the Fourier period must be the repeat unit or
@@ -177,6 +228,8 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
         precision = band_cv = repeat = None
         components, u_c, expanded = {}, None, None
 
+    offsets = [abs(v) for v in alternatives.values() if v is not None] if value_px is not None else []
+    def_sys = (max(offsets) / sqrt(3)) if offsets else None
     status = "accepted" if not reasons and value_px is not None else "rejected"
     to_m = lambda v: None if v is None else float(v) * pixel_m  # noqa: E731
     summary = methods.get(primary_name) or {}
@@ -208,13 +261,30 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
                        "edge_10_90_m": to_m(e1090) if e1090 is not None else None,
                        "min_feature_px": min_feature},
         "method_agreement_rel": agreement,
+        "edge_model": analysis.get("edge_model"),
+        "gate_methods": gate,
+        "alternative_definition_offsets_rel": alternatives,
         "uncertainty": {
             "components_rel": components,
             "combined_standard_rel": u_c,
             "expanded_k2_rel": expanded,
             "expanded_k2_m": None if expanded is None or value_px is None else expanded * value_px * pixel_m,
-            "scope": "internal only; excludes instrument scale calibration (not independently verified)",
+            "scope": ("internal only; excludes instrument scale calibration (not independently "
+                      "verified) and the choice of edge definition on rim-dominated SE profiles "
+                      "(see alternative_definition_offsets_rel)"),
+            # Edge-definition systematic, reported separately and never folded
+            # into acceptance: the largest offset to an alternative definition,
+            # as a rectangular distribution. Centre-to-centre quantities are
+            # largely immune (a symmetric edge offset cancels).
+            "definition_systematic_rel": def_sys,
+            "expanded_k2_with_definition_rel": (None if expanded is None or def_sys is None
+                                                else 2 * sqrt(u_c ** 2 + def_sys ** 2)),
+            "definition_limited": bool(def_sys is not None and 2 * def_sys > tol),
         },
+        "comb": None if comb is None else {kk: comb.get(kk) for kk in (
+            "band_labels", "labels_consistent", "same_type_pitch_px", "sampled_along_px",
+            "comb_normal_px", "merged_pairs")},
+        "pitch_cross_check": analysis.get("pitch_cross_check"),
         "accuracy_validated": False,
         "checks": checks,
         "reasons": reasons,

@@ -52,8 +52,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                       help="Which population when several exist (default auto: reject if ambiguous)")
     auto.add_argument("--challenge-json", type=Path,
                       help="Saved official challenge entry to build the task spec from")
+    auto.add_argument("--task-id", help="Challenge id to select from a multi-challenge JSON listing")
+    auto.add_argument("--accounting", choices=("conservative", "documented", "per_call"),
+                      help="Local action accounting (default conservative: keys + waits)")
     auto.add_argument("--sim-seed", type=int, help="Offline synthetic specimen seed (demo)")
-    auto.add_argument("--specimen", help="Sandbox specimen key (sandbox-run, default mems)")
+    auto.add_argument("--specimen", help="Sandbox specimen key (sandbox-run; default from the task spec, else mems)")
     auto.add_argument("--sandbox-seed", type=int, help="Sandbox specimen seed (sandbox-run)")
     auto.add_argument("--advisor", choices=("none", "stub", "claude"),
                       help="High-level advisor (default stub; claude needs credentials)")
@@ -131,23 +134,26 @@ def run(args: argparse.Namespace, root: Path = ROOT) -> dict[str, Any]:
 
 
 def _spec(args: argparse.Namespace):
-    from src.agent.spec import TaskSpec, default_mems_spec, spec_from_challenge
+    from dataclasses import replace
+
+    from src.agent.spec import default_mems_spec, spec_for_task
 
     if args.challenge_json is not None:
-        entry = json.loads(args.challenge_json.read_text(encoding="utf-8"))
-        spec = spec_from_challenge(entry.get("challenge", entry))
-        if args.quantity or args.selector or args.polarity:
-            spec = TaskSpec(**{**spec.to_dict(), "budget": spec.budget,
-                               "quantity": args.quantity or spec.quantity,
-                               "selector": args.selector or spec.selector,
-                               "polarity": args.polarity or spec.polarity, "locked": spec.locked,
-                               "notes": spec.notes})
-        return spec
-    spec = default_mems_spec(args.quantity or "width", args.selector or "auto")
+        spec = spec_for_task(str(args.challenge_json), args.task_id)
+    else:
+        if args.task_id:
+            raise ValueError("--task-id needs --challenge-json.")
+        spec = default_mems_spec(args.quantity or "width", args.selector or "auto")
+    overrides: dict[str, Any] = {}
+    if args.quantity and args.challenge_json is not None:
+        overrides["quantity"] = args.quantity
+    if args.selector and args.challenge_json is not None:
+        overrides["selector"] = args.selector
     if args.polarity:
-        spec = TaskSpec(**{**spec.to_dict(), "budget": spec.budget, "polarity": args.polarity,
-                           "notes": spec.notes})
-    return spec
+        overrides["polarity"] = args.polarity
+    if args.accounting:
+        overrides["budget"] = replace(spec.budget, accounting=args.accounting)
+    return replace(spec, **overrides) if overrides else spec
 
 
 def _run_workflow_mode(args: argparse.Namespace, root: Path) -> dict[str, Any]:
@@ -173,7 +179,8 @@ def _run_workflow_mode(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                                 spec=spec, root=root, llm=advisor)
     from src.agent.autonomous import run_sandbox
 
-    return run_sandbox(spec=spec, root=root, llm=advisor, specimen=args.specimen or "mems",
+    return run_sandbox(spec=spec, root=root, llm=advisor,
+                       specimen=args.specimen or spec.specimen or "mems",
                        seed=args.sandbox_seed)
 
 

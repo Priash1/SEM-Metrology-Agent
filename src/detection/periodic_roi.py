@@ -6,7 +6,7 @@ Neither stage needs calibration, ground truth or instrument-specific metadata.
 """
 
 from dataclasses import dataclass
-from math import atan2, ceil, degrees, hypot, radians, sqrt
+from math import atan2, ceil, cos, degrees, hypot, radians, sin, sqrt
 from numbers import Integral
 
 import cv2
@@ -147,6 +147,48 @@ def _in_box(region: Region, box: Box) -> bool:
     return left <= x + w / 2 < left + width and top <= y + h / 2 < top + height
 
 
+def normal_cycles(region: Region) -> float:
+    """Number of repeats across the bars inside the region's box."""
+    _, _, w, h = region.box
+    theta = radians(region.angle_deg)
+    extent = abs(sin(theta)) * w + abs(cos(theta)) * h
+    return extent / region.period_px
+
+
+def _merge_tiles(tiles: list[Region]) -> list[Region]:
+    """Union overlapping or touching tiles that share orientation and period."""
+    groups: list[list[Region]] = []
+    for tile in sorted(tiles, key=lambda r: r.score, reverse=True):
+        for group in groups:
+            ref = group[0]
+            dang = abs((tile.angle_deg - ref.angle_deg + 90) % 180 - 90)
+            close = any(
+                t.box[0] <= tile.box[0] + tile.box[2] and tile.box[0] <= t.box[0] + t.box[2]
+                and t.box[1] <= tile.box[1] + tile.box[3] and tile.box[1] <= t.box[1] + t.box[3]
+                for t in group
+            )
+            if dang < 3 and abs(tile.period_px / ref.period_px - 1) < 0.1 and close:
+                group.append(tile)
+                break
+        else:
+            groups.append([tile])
+    merged = []
+    for group in groups:
+        if len(group) < 2:
+            continue  # a single tile is too weak evidence on its own
+        x0 = min(t.box[0] for t in group)
+        y0 = min(t.box[1] for t in group)
+        x1 = max(t.box[0] + t.box[2] for t in group)
+        y1 = max(t.box[1] + t.box[3] for t in group)
+        merged.append(Region(
+            (x0, y0, x1 - x0, y1 - y0),
+            float(np.median([t.angle_deg for t in group])),
+            float(np.median([t.period_px for t in group])),
+            float(np.median([t.score for t in group])),
+        ))
+    return merged
+
+
 def find_regions(image: np.ndarray, roi: Box | None = None) -> list[Region]:
     """Return repeated-line candidates in descending score order.
 
@@ -182,13 +224,26 @@ def find_regions(image: np.ndarray, roi: Box | None = None) -> list[Region]:
             return [Region(roi, seed.angle_deg, seed.period_px, seed.score)]
         raise ValueError("No sustained periodic lines in the selected ROI.")
 
-    found = []
-    for seed in _scan(view)[:12]:
-        if any(_in_box(seed, region.box) for region in found):
+    found, tried, tiles = [], [], []
+    for seed in _scan(view)[:40]:
+        # Skip near-duplicate windows of a structure that was already examined.
+        if any(_in_box(seed, box) for box in tried) or any(_in_box(seed, r.box) for r in found):
             continue
         box = _support(view, seed)
         if box is None:
+            # Interdigitated combs with unequal gaps repeat every two bands; the
+            # strongest peak is then a harmonic whose phase drifts. Retry at the
+            # sub-harmonic, which is the true repeat unit.
+            double = Region(seed.box, seed.angle_deg, 2 * seed.period_px, seed.score)
+            box = _support(view, double)
+        if box is None:
+            tried.append(seed.box)
+            # Sparse thin lines (e.g. comb fingers at survey magnification) may
+            # fail the connectivity test yet repeat many times inside the tile.
+            if normal_cycles(seed) >= 8:
+                tiles.append(seed)
             continue
+        tried.append(box)
         # Re-estimate on the supported footprint to use as many bars as possible.
         _, _, w, h = box
         if min(w, h) < 16:
@@ -197,6 +252,9 @@ def find_regions(image: np.ndarray, roi: Box | None = None) -> list[Region]:
         refined = _estimate(signal, box, _window(w, h))
         if refined and not any(_in_box(refined, region.box) for region in found):
             found.append(refined)
+    for merged in _merge_tiles(tiles):
+        if not any(_in_box(merged, r.box) for r in found):
+            found.append(merged)
     if not found:
         raise ValueError("No sustained periodic lines detected.")
     return sorted(found, key=lambda r: r.score, reverse=True)

@@ -17,24 +17,38 @@ from src.agent.spec import TaskSpec, default_mems_spec, spec_from_challenge
 from src.agent.workflow import WorkflowConfig
 from src.control.optics import _vertex, parse_dof_m, sharpness
 from src.detection.periodic_roi import find_regions
+from src.agent.workflow import _regions, choose_analysis
+from src.detection.periodic_roi import Region
 from src.measurement.decision import decide
 from src.measurement.electrodes import analyze_bands
 from src.microscope.sim_instrument import SimulatedSEM
 
 
-def _focused(seed: int, mag: float = 1600):
+def _focused(seed: int, mag: float | None = None):
+    """Focused, stigmated view of the comb centre. Test setup only: the
+    magnification is chosen from the synthetic truth so that the unit period
+    spans ~180 px (about four repeats along the shorter image axis)."""
     sim = SimulatedSEM(seed=seed)
     sp = sim.specimen
+    if mag is None:
+        mag = 0.127 / 1024 * 180 / sim.truth()["unit_period_m"]
     sim.set(focus=sp.surface_z, stageX=sp.center[0], stageY=sp.center[1], mag=mag,
             stigX=sp.stig0[0], stigY=sp.stig0[1])
     return sim, sim.image(), sim.readouts()["pixel"]
 
 
+def _regions_or_axis(sim, image):
+    regions = _regions(image)
+    if regions:
+        return regions, None
+    angle = 90.0 - np.degrees(sim.specimen.angle_rad)  # test setup: orientation from truth
+    return [], Region((0, 0, image.shape[1], image.shape[0]), angle, 50.0, 0.0)
+
+
 @pytest.mark.parametrize("seed", [3, 8])
 def test_band_analysis_recovers_unequal_gaps_and_populations(seed):
     sim, image, pixel = _focused(seed)
-    region = find_regions(image)[0]
-    analysis = analyze_bands(image, region.box, region.angle_deg)
+    analysis, region = choose_analysis(image, *_regions_or_axis(sim, image))
     truth = sim.truth()
     assert analysis["unit_cell"]["bands_per_unit"] == 2  # alternating gaps
     primary = analysis["methods"]["gradient"]
@@ -48,14 +62,13 @@ def test_band_analysis_recovers_unequal_gaps_and_populations(seed):
 
 def test_decision_rejects_ambiguous_populations_and_keeps_concepts_separate():
     sim, image, pixel = _focused(3)
-    region = find_regions(image)[0]
-    analysis = analyze_bands(image, region.box, region.angle_deg)
-    gap = decide(analysis, "gap", "auto", 0.02, pixel, spectral_period_px=region.period_px)
+    analysis, region = choose_analysis(image, *_regions_or_axis(sim, image))
+    gap = decide(analysis, "gap", "auto", 0.02, pixel, spectral_period_px=analysis["fourier_period_px"])
     assert gap["status"] == "rejected" and gap["value_m"] is None
     assert any("populations" in r for r in gap["reasons"])
     spacing = decide(analysis, "adjacent_spacing", "auto", 0.02, pixel)
     assert spacing["status"] == "rejected"
-    unit = decide(analysis, "unit_period", "auto", 0.02, pixel, spectral_period_px=region.period_px)
+    unit = decide(analysis, "unit_period", "auto", 0.02, pixel, spectral_period_px=analysis["fourier_period_px"])
     assert unit["status"] == "accepted", unit["reasons"]
     assert abs(unit["value_m"] / sim.truth()["unit_period_m"] - 1) < 0.002
     assert unit["accuracy_validated"] is False

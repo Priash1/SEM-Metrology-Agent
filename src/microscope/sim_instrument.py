@@ -39,6 +39,12 @@ class Specimen:
     dust: np.ndarray  # (M, 3) x, y, r in world frame
     surface_z: float
     stig0: tuple[float, float]
+    # Decoy folded spring beside the comb (offset beyond the spine, beam
+    # width, beam pitch, number of beams, length), all in the comb frame.
+    # Few repeats with strong contrast: a target-selection trap like the one
+    # met in the live sandbox survey.
+    spring: tuple[float, float, float, int, float] | None = None
+    twin: float = 0.0  # offset (comb frame, along the fingers) of an identical second comb
 
     def truth(self) -> dict:
         widths = self.edges[:, 1] - self.edges[:, 0]
@@ -62,7 +68,7 @@ def make_specimen(seed: int) -> Specimen:
     w_a = rng.uniform(3.0e-6, 5.0e-6)
     w_b = w_a * (1.0 if rng.random() < 0.5 else rng.uniform(0.8, 1.2))
     g_1 = rng.uniform(2.0e-6, 3.5e-6)
-    g_2 = g_1 * rng.uniform(1.6, 2.4)
+    g_2 = g_1 * rng.uniform(1.6, 5.0)  # live soimems comb: wide/narrow gap ratio ~4.5
     x, edges, types = 0.0, [], []
     for i in range(n):
         w = w_a if i % 2 == 0 else w_b
@@ -78,7 +84,12 @@ def make_specimen(seed: int) -> Specimen:
         rng.uniform(-400e-6, 400e-6, 60), rng.uniform(-300e-6, 300e-6, 60),
         rng.uniform(0.5e-6, 3e-6, 60),
     ])
+    pitch = float(np.mean(np.diff(edges_arr.mean(axis=1))))
+    spring = (float(rng.uniform(25e-6, 45e-6)), float(1.3 * w_a), float(rng.uniform(2.5, 3.5) * pitch),
+              int(rng.integers(3, 6)), float(rng.uniform(150e-6, 220e-6)))
+    twin = -float(rng.uniform(190e-6, 240e-6))  # opposite side from the spring
     return Specimen(
+        spring=spring, twin=twin,
         center=center, angle_rad=float((rng.choice([0.0, 90.0]) + rng.uniform(-6, 6)) * pi / 180),
         edges=edges_arr, types=np.asarray(types), length=float(rng.uniform(70e-6, 100e-6)),
         spine=12e-6, tip_gap=5e-6, pad=pad, dust=dust,
@@ -192,6 +203,15 @@ class SimulatedSEM:
         half = s.length / 2
         flat = s.edges.ravel()
         m = np.zeros((len(y1), len(x1)), dtype=bool)
+        # Primary comb, plus an identical twin comb beyond the spring (as on
+        # the live specimen, two combs of similar rank appear in the survey).
+        for shift in ((0.0,) if not s.twin else (0.0, s.twin)):
+            self._comb(m, px, py - shift, half, flat)
+        self._extras(m, xs, ys, px, py, half)
+        return self._dust(m, x1, y1)
+
+    def _comb(self, m: np.ndarray, px: np.ndarray, py: np.ndarray, half: float, flat: np.ndarray) -> None:
+        s = self.specimen
         near = (np.abs(py) < half + s.spine + 1e-6) & (px >= flat[0] - 7e-6) & (px <= flat[-1] + 7e-6)
         if near.any():
             qx, qy = px[near], py[near]
@@ -204,8 +224,23 @@ class SimulatedSEM:
             hit = (idx % 2 == 1) & (qy >= lo) & (qy <= hi)
             extent = (qx >= flat[0] - 6e-6) & (qx <= flat[-1] + 6e-6)
             hit |= extent & (((qy > half) & (qy < half + s.spine)) | ((qy < -half) & (qy > -half - s.spine)))
-            m[near] = hit
+            m[near] |= hit
+
+    def _extras(self, m, xs, ys, px, py, half) -> None:
+        s = self.specimen
+        if s.spring is not None:
+            offset, width, pitch, n_beams, length = s.spring
+            base = half + s.spine + offset
+            along = np.abs(px) < length / 2
+            if along.any():
+                rel = (py - base) / pitch
+                j = np.rint(rel)
+                beam = (j >= 0) & (j < n_beams) & (np.abs(py - base - j * pitch) < width / 2)
+                m |= along & beam
         m |= (np.abs(ys - s.pad[1]) < s.pad[2]) & (np.abs(xs - s.pad[0]) < s.pad[2])
+
+    def _dust(self, m: np.ndarray, x1: np.ndarray, y1: np.ndarray) -> np.ndarray:
+        s = self.specimen
         order_y = np.argsort(y1)
         for x0, y0, r in s.dust:
             c0, c1 = np.searchsorted(x1, [x0 - r, x0 + r])
@@ -227,10 +262,15 @@ class SimulatedSEM:
         ys = v["stageY"] - (w[:, None] - (HEIGHT - 1) / 2) * pixel
         mask = self._mask(xs[0], ys[:, 0])
         cover = mask.reshape(HEIGHT, sub, WIDTH, sub).mean(axis=(1, 3)).astype(np.float32)
+        # Mirror x so the stage convention matches the official semtwin docs:
+        # increasing stageX moves image content right, stageY moves it down.
+        cover = np.ascontiguousarray(cover[:, ::-1])
         # Secondary-electron edge brightening inside structure boundaries.
-        edge_px = max(0.25e-6 / pixel, 0.3)
+        edge_px = max(0.4e-6 / pixel, 0.3)  # ~0.4 um rims, as on live fingers
         rim = np.clip(cover - cv2.GaussianBlur(cover, (0, 0), edge_px), 0, None)
-        signal = 0.22 + 0.38 * cover + 0.9 * rim
+        # Rim-dominated contrast as observed in sandbox frames: bright edge
+        # rims around a dim interior (interior ~25 % of the rim contrast).
+        signal = 0.18 + 0.16 * cover + 1.1 * rim
         signal = self._blur(signal, pixel)
         rng = np.random.default_rng((self.seed, self.frames, int(self.t * 1000)))
         sd = 0.09 * self.noise_scale * np.sqrt(1e-6 / v["dwell"]) * np.sqrt(np.clip(signal, 0.02, None))

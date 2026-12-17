@@ -11,8 +11,12 @@ Separate clocks and counters are kept because they mean different things:
 
 Action rules are ambiguous in the public material (per call vs per key, and
 whether waits count). The default ``conservative`` mode charges one action
-per control key and one per wait. When the server reports a counter, the
-larger of the two is used.
+per control key and one per wait. ``documented`` follows the official
+semtwin MCP documentation ("time, beam dose and number of writes count
+against the challenge budget"): one action per written key, waits cost
+time but no action. ``per_call`` charges one action per write call. When
+the server reports a counter, the larger of the local and server counts is
+used, so a local undercount can never hide real usage.
 """
 
 from __future__ import annotations
@@ -26,6 +30,9 @@ class BudgetExceeded(RuntimeError):
     """An operation would leave less than the configured safety reserve."""
 
 
+ACCOUNTING_MODES = ("conservative", "documented", "per_call")
+
+
 @dataclass(frozen=True)
 class BudgetLimits:
     wall_s: float | None = 600.0
@@ -34,13 +41,13 @@ class BudgetLimits:
     http_requests: int | None = 3000
     llm_usd: float | None = 2.0
     reserve_fraction: float = 0.15
-    accounting: str = "conservative"  # or "per_call"
+    accounting: str = "conservative"  # or "documented" / "per_call"
 
     def __post_init__(self) -> None:
         if not 0 <= self.reserve_fraction < 1:
             raise ValueError("reserve_fraction must be in [0, 1).")
-        if self.accounting not in ("conservative", "per_call"):
-            raise ValueError("accounting must be conservative or per_call.")
+        if self.accounting not in ACCOUNTING_MODES:
+            raise ValueError(f"accounting must be one of {ACCOUNTING_MODES}.")
 
 
 @dataclass
@@ -106,10 +113,14 @@ class BudgetGuard:
 
     # ----- charging ------------------------------------------------------
     def write_cost(self, n_keys: int) -> int:
-        return n_keys if self.limits.accounting == "conservative" else 1
+        return 1 if self.limits.accounting == "per_call" else n_keys
 
     def wait_cost(self) -> int:
         return 1 if self.limits.accounting == "conservative" else 0
+
+    def eval_cost(self, n_keys: int = 1) -> int:
+        """Actions for one set + fresh frame (the unit of every optimiser step)."""
+        return self.write_cost(n_keys) + self.wait_cost()
 
     def charge_write(self, n_keys: int, label: str = "set") -> None:
         cost = self.write_cost(n_keys)
