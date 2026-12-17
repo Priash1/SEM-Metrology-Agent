@@ -30,6 +30,12 @@ DEFAULT_CONTROLS = frozenset({
     "mag", "focus", "stageX", "stageY", "stigX", "stigY",
     "contrast", "brightness", "dwell", "srot",
 })
+# Beam energy is NOT in the default allowlist. Only the comb narrow-gap
+# sandbox task opts in (``beam_energy_policy``), and then only to values in
+# this range (volts): it can lower the landing energy and restore it, never
+# raise it above the 15 kV start.
+BEAM_ENERGY_CONTROL = "hv"
+BEAM_ENERGY_BOUNDS_V = (3000.0, 15000.0)
 # No instrument actions are needed: acquisition uses /wait + /image, and the
 # automatic procedures are locked in scored runs. Keep the default empty.
 DEFAULT_ACTIONS: frozenset[str] = frozenset()
@@ -75,6 +81,7 @@ class SandboxPolicy:
     controls: frozenset[str] = DEFAULT_CONTROLS
     actions: frozenset[str] = DEFAULT_ACTIONS
     max_wait_s: float = 60.0
+    bounds: tuple[tuple[str, float, float], ...] = ()  # (key, min, max) value limits
 
     def check(self, method: str, path: str, body: Any, registry: SessionRegistry) -> str:
         """Return a short label for an allowed request or raise SafetyViolation."""
@@ -126,6 +133,20 @@ class SandboxPolicy:
         for value in values.values():
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
                 raise SafetyViolation("Control values must be finite numbers.")
+        for key, lo, hi in self.bounds:
+            if key in values and not lo <= values[key] <= hi:
+                raise SafetyViolation(f"Control {key!r} outside its sandbox range [{lo}, {hi}].")
+
+
+def beam_energy_policy() -> SandboxPolicy:
+    """Default sandbox policy plus bounded beam energy (narrow-gap task only).
+
+    Every other rule is identical: scored runs, submissions, automatic
+    procedures and foreign sessions stay refused.
+    """
+    lo, hi = BEAM_ENERGY_BOUNDS_V
+    return SandboxPolicy(controls=DEFAULT_CONTROLS | {BEAM_ENERGY_CONTROL},
+                         bounds=((BEAM_ENERGY_CONTROL, lo, hi),))
 
 
 def _relative(path: str, base_path: str) -> str:

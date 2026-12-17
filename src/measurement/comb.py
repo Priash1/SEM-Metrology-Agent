@@ -435,3 +435,36 @@ def analyze_comb(image: NDArray, angle_deg: float, polarity: str = "bright",
         else (same_type["L"] - same_type["R"]) / unit,
     }
     return a, comb
+
+
+def refine_angle(image: NDArray, angle_deg: float, span: float = 3.0, box=None) -> float:
+    """Band orientation by projection sharpness (no edges, no periodicity).
+
+    Profiles across the bands are sharpest when the projection direction is
+    exactly along them. Coarse grid over +-``span`` degrees, then a fine
+    grid and a parabolic refinement. Needed after a scan rotation (slanted-
+    edge dithering) and to remove small detector angle errors.
+    """
+    box = box or frame_box(image.shape, 0.08)
+    small = cv2.resize(image.astype(np.float32), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    sbox = tuple(int(v * 0.5) for v in box)
+
+    def score(a: float) -> float:
+        r = rectify(small, sbox, a)
+        prof = np.where(r["valid"], r["image"], np.nan)
+        prof = np.nanmean(prof, axis=1)
+        prof = prof[np.isfinite(prof)]
+        return float(np.sum(np.diff(prof) ** 2)) if len(prof) > 8 else 0.0
+
+    best = angle_deg
+    for step, width in ((0.25, span), (0.025, 0.3)):
+        grid = best + np.arange(-width, width + 1e-9, step)
+        vals = np.array([score(a) for a in grid])
+        k = int(np.argmax(vals))
+        best = float(grid[k])
+        if 0 < k < len(grid) - 1:
+            y0, y1, y2 = vals[k - 1:k + 2]
+            den = y0 - 2 * y1 + y2
+            if den < 0:
+                best += float(0.5 * (y0 - y2) / den * step)
+    return best

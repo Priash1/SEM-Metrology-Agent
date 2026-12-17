@@ -65,7 +65,10 @@ def run_sandbox(spec: TaskSpec | None = None, root: Path = ROOT, llm: Any = None
     directory = root / "outputs" / "runs" / name
     recorder = Recorder(directory / "actions.jsonl")
     budget = BudgetGuard(spec.budget)
-    session, client = open_sandbox(budget, recorder, specimen=specimen, seed=seed)
+    cfg = config or WorkflowConfig()
+    beam = spec.quantity == "gap" and spec.bands_per_unit == 2 and cfg.gap_beam_kv > 0
+    session, client = open_sandbox(budget, recorder, specimen=specimen, seed=seed,
+                                   allow_beam_energy=beam)
     try:
         result = Workflow(session, spec, directory, llm=llm, config=config).run()
     finally:

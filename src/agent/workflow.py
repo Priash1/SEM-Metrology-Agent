@@ -12,7 +12,7 @@ number, override a rejection, or issue instrument commands.
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import hypot, isclose
 from pathlib import Path
 from typing import Any
@@ -22,11 +22,11 @@ import numpy as np
 from src.agent.spec import TaskSpec
 from src.control.optics import coarse_focus, fine_focus, optimize_stigmation, sharpness, stage_delta
 from src.detection.periodic_roi import Region, find_regions, normal_cycles
-from src.measurement.comb import analyze_comb, frame_box
+from src.measurement.comb import analyze_comb, frame_box, refine_angle
 from src.measurement.decision import decide
 from src.measurement.electrodes import analyze_bands
 from src.microscope.budget import BudgetExceeded
-from src.microscope.guard import SafetyViolation
+from src.microscope.guard import BEAM_ENERGY_BOUNDS_V, SafetyViolation
 from src.microscope.image_acquisition import Frame
 from src.microscope.session import InstrumentError, ManagedSession, acquire_frame
 from src.utils.evidence import Evidence
@@ -53,6 +53,8 @@ class WorkflowConfig:
     max_recoveries: int = 1  # zoom-out recoveries when the target leaves the field
     soft_action_cap: int = 120  # optional phases (planned zoom, reacquire) stop here;
     #                             the BudgetGuard reserve remains the hard limit
+    scan_dither_deg: float = 2.0  # comb width/gap: slanted-edge scan rotation (0 = off)
+    gap_beam_kv: float = 5.0  # comb narrow gap: lower beam energy to shrink SE edge spread (0 = off)
 
 
 # Quantity-specific acquisition goals. Period-type quantities need many repeat
@@ -71,6 +73,84 @@ def normal_extent_px(shape: tuple[int, int], angle_deg: float, margin: float = 0
     h, w = shape
     a = np.radians(angle_deg)
     return margin * (abs(np.sin(a)) * w + abs(np.cos(a)) * h)
+
+
+def srot_units(spec: dict[str, Any] | None) -> str | None:
+    """Angular unit of the scan-rotation control, from its own schema only.
+
+    An explicit unit field wins. Otherwise the range decides: a maximum of
+    at most 2 pi + slack is radians, at least 90 is degrees. Anything else is
+    ambiguous and the caller must not write the control.
+    """
+    if not spec:
+        return None
+    unit = str(spec.get("unit") or spec.get("units") or "").strip().lower()
+    if unit in ("rad", "radian", "radians"):
+        return "rad"
+    if unit in ("deg", "degree", "degrees", "\u00b0"):
+        return "deg"
+    hi, lo = spec.get("max"), spec.get("min")
+    span = max(abs(v) for v in (hi, lo) if isinstance(v, (int, float))) if any(
+        isinstance(v, (int, float)) for v in (hi, lo)) else None
+    if span is None:
+        return None
+    if span <= 2 * np.pi + 0.05:
+        return "rad"
+    if span >= 90:
+        return "deg"
+    return None
+
+
+HV_GUARD_RANGE_V = BEAM_ENERGY_BOUNDS_V
+
+
+def hv_plan(spec: dict[str, Any] | None, current: Any, readout_v: Any, target_kv: float) -> dict[str, Any]:
+    """Validate a beam-energy change against the control's own schema.
+
+    Returns {"skip": reason} unless every condition holds: numeric range,
+    unit volts (explicit, or a range reaching >= 1000), current setting
+    consistent with the hv readout, target inside the schema range and the
+    guard range, and the target below the current energy (only decreases).
+    """
+    if not spec:
+        return {"skip": "no hv control in schema"}
+    lo, hi = spec.get("min"), spec.get("max")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (lo, hi)):
+        return {"skip": "hv schema has no numeric range"}
+    unit = str(spec.get("unit") or spec.get("units") or "").strip().lower()
+    if unit not in ("v", "volt", "volts") and not (unit == "" and hi >= 1000):
+        return {"skip": f"hv unit not volts (unit={unit!r}, max={hi})"}
+    try:
+        current = float(current)
+    except (TypeError, ValueError):
+        return {"skip": "current hv setting unknown"}
+    if isinstance(readout_v, (int, float)) and not isclose(float(readout_v), current, rel_tol=0.02):
+        return {"skip": f"hv setting {current} inconsistent with readout {readout_v}"}
+    target = 1000.0 * float(target_kv)
+    if not (lo <= target <= hi):
+        return {"skip": f"target {target} V outside schema range [{lo}, {hi}]"}
+    if not (HV_GUARD_RANGE_V[0] <= target <= HV_GUARD_RANGE_V[1]):
+        return {"skip": f"target {target} V outside guard range {HV_GUARD_RANGE_V}"}
+    if target >= current:
+        return {"skip": f"target {target} V not below current {current} V"}
+    return {"unit": "V", "start": current, "target": target, "min": lo, "max": hi}
+
+
+def definition_limited_stop(decision: dict[str, Any], factor: float | None) -> bool:
+    """True when reacquiring at the same conditions cannot change the verdict.
+
+    All failed checks are the edge-definition agreement and/or the expanded
+    uncertainty, the edge-definition term is the largest uncertainty
+    component, and the zoom plan cannot change the magnification.
+    """
+    failed = {c["check"] for c in decision.get("checks", []) if not c["pass"]}
+    if not failed or not failed <= {"edge_definition_agreement_rel", "expanded_internal_uncertainty_rel"}:
+        return False
+    comps = (decision.get("uncertainty") or {}).get("components_rel") or {}
+    comps = {k: v for k, v in comps.items() if isinstance(v, (int, float))}
+    if not comps or max(comps, key=comps.get) != "edge_definition":
+        return False
+    return factor is None or 0.87 < factor < 1.15
 
 
 def plan_zoom(analysis: dict[str, Any] | None, shape: tuple[int, int], angle_deg: float,
@@ -109,6 +189,18 @@ def plan_zoom(analysis: dict[str, Any] | None, shape: tuple[int, int], angle_deg
         feature = analysis["quality"]["min_width_px"]  # centres: finger width matters
     elif comb is not None and comb.get("merged_pairs"):
         feature = min(feature, 2.0)  # fingers split only by connectivity: gap unresolved
+    if comb is not None and quantity in ("width", "gap"):
+        # Width/gap are measured only inside the overlap, and the moving/fixed
+        # labels need the fingers to visibly continue past both overlap ends.
+        # Keep (overlap + 2 * reach) inside 85 % of the field along the fingers.
+        o0, o1 = comb["overlap_along_px"]
+        reach = max(4.0, float(analysis["quality"].get("min_width_px") or 0.0))
+        h, w = shape
+        a = np.radians(angle_deg)
+        along_extent = abs(np.cos(a)) * w + abs(np.sin(a)) * h
+        need = (o1 - o0) + 2 * reach
+        if need > 0:
+            max_factor = min(max_factor, 0.85 * along_extent / need)
     want = goals["feature_px"] / max(feature, 1e-6)
     if max_factor < 0.87:
         factor, why = max_factor, f"too few repeats ({extent / unit:.1f} < {goals['min_units']})"
@@ -145,8 +237,14 @@ def worst_case_actions(cfg: "WorkflowConfig", eval_cost: int, write_cost_1: int,
         "optimise": fine + stig + refocus,
         "planned_zoom": cfg.plan_steps * zoom_step,
         "recovery": cfg.max_recoveries * (2 * zoom + move),
-        "final_frames": (cfg.max_reacquire + 1) * cfg.final_frames * wait_cost,
-        "reacquire": cfg.max_reacquire * retry,
+        "final_frames": cfg.final_frames * wait_cost,
+        "scan_dither": (2 * write_cost_1 + wait_cost) if cfg.scan_dither_deg else 0,
+        # A gap beam-energy step replaces all reacquisitions (never both):
+        # hv write + frame, 3-eval refocus, 2 x 3-eval stigmation, refocus,
+        # probe frames, one restoring write.
+        "reacquire_or_beam": max(
+            cfg.max_reacquire * (retry + cfg.final_frames * wait_cost),
+            (2 * write_cost_1 + 3 * wait_cost + 4 * search(3)) if cfg.gap_beam_kv else 0),
     }
     parts["total"] = sum(parts.values())
     return parts
@@ -266,6 +364,7 @@ class Workflow:
         self.signs_verified = [False, False]
         self.recoveries = 0
         self.target_try = 0
+        self.beam_step_done = False
         self.advice: list[dict[str, Any]] = []
         self._t0 = time.monotonic()
 
@@ -310,7 +409,14 @@ class Workflow:
             raise WorkflowAbort("Touch alarm active at start; not moving anything.")
         if ro.get("beam") is False or ro.get("vacuum") not in (None, "vac"):
             raise WorkflowAbort("Beam off or chamber not under vacuum; not changing instrument state.")
+        srot = next((c for c in schema.get("controls", []) if c.get("key") == "srot"), None)
+        hv = next((c for c in schema.get("controls", []) if c.get("key") == "hv"), None)
         info = {"controls": sorted(keys), "actions": schema.get("actions", []),
+                "srot_schema": None if srot is None else {
+                    k: srot.get(k) for k in ("min", "max", "unit", "units", "step") if k in srot},
+                "hv_schema": None if hv is None else {
+                    k: hv.get(k) for k in ("min", "max", "unit", "units", "step", "value") if k in hv},
+                "hv_readout": ro.get("hv"), "landing_readout": ro.get("landing"),
                 "start_mag": ro.get("mag"), "start_focus": ro.get("focus"),
                 "stage_wd": (ro.get("stage") or {}).get("wd"), "clock": self.s.clock}
         self.phase("inspect", **{k: v for k, v in info.items() if k != "controls"})
@@ -542,6 +648,8 @@ class Workflow:
         # smallest there, so residual defocus cannot masquerade as
         # astigmatism (observed at low magnification on synthetic data).
         frame = self.optimize(frame, roi=self.roi(target, frame), focus=False)
+        frame, target = self.dither_scan(frame, target)
+        frame, target = self.lower_beam_energy(frame, target)
         attempts = []
         for attempt in range(self.cfg.max_reacquire + 1):
             n_frames = self.cfg.final_frames
@@ -563,6 +671,10 @@ class Workflow:
                        value_m=decision["candidate_value_m"], reasons=decision["reasons"])
             if decision["status"] == "accepted" or attempt == self.cfg.max_reacquire:
                 break
+            if self.beam_step_done:
+                # The beam-energy step used the reacquisition budget.
+                self.phase("reacquire_plan", attempt=attempt, skipped="beam-energy step replaces reacquisition")
+                break
             retry_cost = 2 * b_eval(self) + self.final_reserve()
             if not self.optional_affordable(retry_cost):
                 self.phase("reacquire_plan", attempt=attempt, skipped="budget or soft action cap")
@@ -574,6 +686,12 @@ class Workflow:
                                     self.spec.quantity, self.cfg.max_reacquire_zoom,
                                     expected_k=self.spec.bands_per_unit)
             self.phase("reacquire_plan", attempt=attempt, factor=factor, why=why, suggested=sorted(todo))
+            if definition_limited_stop(decision, factor):
+                # Same magnification, same beam: fresh frames reproduce the
+                # same edge-definition spread (live gap run: 3.74/4.04/3.61 %).
+                self.phase("reacquire_plan", attempt=attempt,
+                           skipped="edge-definition uncertainty dominates and magnification cannot improve")
+                break
             target = region
             if factor is not None and not 0.87 < factor < 1.15:
                 frame, target = self.adapt(final_frames[0], region, 1, label="reacquire",
@@ -586,6 +704,120 @@ class Workflow:
             else:
                 break  # e.g. definition ambiguity: more data will not resolve it
         return analysis, decision, region, final_frames, calib, attempts
+
+    def dither_scan(self, frame: Frame, target: Region) -> tuple[Frame, Region]:
+        """Slanted-edge dithering for comb width/gap (verified, reversible).
+
+        Live frames are grid-locked: every edge of a frame shares the same
+        sub-pixel phase, so averaging along the fingers cannot reduce edge
+        quantisation (up to +/- 1 px on a width). A small scan rotation makes
+        the edge phase sweep through several pixel cycles along each finger,
+        so the along-finger average dithers the quantisation away. The
+        rotation is kept only if the measured finger angle changed by the
+        commanded amount; otherwise it is reverted and the grid-lock term
+        stays in the uncertainty budget. Pitch tasks are never rotated.
+        """
+        deg = self.cfg.scan_dither_deg
+        if not deg or self.spec.quantity not in ("width", "gap") or self.spec.bands_per_unit != 2 \
+                or not self.s.has("srot") or "srot" in self.spec.locked:
+            return frame, target
+        spec = self.s.controls().get("srot")
+        unit = srot_units(spec)
+        if unit is None:
+            self.phase("scan_dither", skipped="srot unit ambiguous from schema", schema=spec)
+            return frame, target
+        b = self.s.budget
+        cost = 2 * b.write_cost(1) + b.wait_cost()
+        if not self.optional_affordable(cost + self.final_reserve()):
+            self.phase("scan_dither", skipped="budget or soft action cap")
+            return frame, target
+        try:
+            start = float(self.controls().get("srot", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            start = 0.0
+        delta = np.radians(deg) if unit == "rad" else float(deg)
+        angle0 = refine_angle(frame.image, target.angle_deg)
+        self.s.set(srot=start + delta)
+        new = acquire_frame(self.s)
+        angle1 = refine_angle(new.image, angle0, span=deg + 2.0)
+        turned = abs((angle1 - angle0 + 90) % 180 - 90)
+        ok = 0.5 * deg <= turned <= 1.5 * deg
+        self.phase("scan_dither", unit=unit, srot_from=start, srot_to=start + delta,
+                   angle_before_deg=angle0, angle_after_deg=angle1, turned_deg=turned, kept=ok)
+        if not ok:
+            self.s.set(srot=start)  # the pre-rotation frame was taken in this state
+            return frame, target
+        return new, replace(target, angle_deg=angle1)
+
+    def lower_beam_energy(self, frame: Frame, target: Region) -> tuple[Frame, Region]:
+        """Comb narrow gap only: lower the beam energy, re-optimise, verify.
+
+        On the live gap frames the consistent edge definitions differ by a
+        fixed ~15 nm per edge that grows with the SE edge spread (beam plus
+        interaction volume, ~105 nm sigma at 15 kV); on a 0.84 um gap that is
+        3.6 %. A lower landing energy shrinks the interaction volume. The
+        change is kept only if the measured edge blur drops by >= 10 % with
+        no charging, touch alarm or saturation and the comb still resolved;
+        otherwise hv, focus and stigmators are restored and the pre-change
+        frame (taken in that state) is used. Validation is unchanged.
+        """
+        kv = self.cfg.gap_beam_kv
+        if not kv or self.spec.quantity != "gap" or self.spec.bands_per_unit != 2 \
+                or not self.s.has("hv") or "hv" in self.spec.locked:
+            return frame, target
+        ctrl = self.controls()
+        plan = hv_plan(self.s.controls().get("hv"), ctrl.get("hv"), frame.readouts.get("hv"), kv)
+        if "skip" in plan:
+            self.phase("beam_energy", skipped=plan["skip"])
+            return frame, target
+        b = self.s.budget
+        cost = b.write_cost(1) + 3 * b.wait_cost() + 4 * (3 * b.eval_cost(1) + b.write_cost(1)) \
+            + b.write_cost(4)
+        if not self.optional_affordable(cost + self.final_reserve()):
+            self.phase("beam_energy", skipped="budget or soft action cap")
+            return frame, target
+        before, _ = analyze_comb(frame.image, target.angle_deg, self.spec.polarity)
+        if before is None:
+            self.phase("beam_energy", skipped="comb not resolved before the change")
+            return frame, target
+        sig0 = float(before["quality"]["edge_sigma_px"])
+        restore = {k: float(ctrl[k]) for k in ("hv", "focus", "stigX", "stigY")
+                   if isinstance(ctrl.get(k), (int, float)) and k not in self.spec.locked}
+        self.beam_step_done = True
+        self.s.set(hv=plan["target"])
+        first = acquire_frame(self.s)
+        saved = self.cfg
+        self.cfg = replace(saved, fine_focus_evals=3, stig_evals_per_axis=3)
+        try:  # focus and astigmatism both change with the landing energy
+            new = self.optimize(first, stigmation=True, roi=self.roi(target, first))
+        finally:
+            self.cfg = saved
+        angle = refine_angle(new.image, target.angle_deg, span=1.5)
+        after, _ = analyze_comb(new.image, angle, self.spec.polarity)
+        ro = new.readouts
+        sat = float(np.mean((new.image == 0) | (new.image == 65535)))
+        sig1 = float(after["quality"]["edge_sigma_px"]) if after is not None else None
+        problems = []
+        if ro.get("charging") or first.readouts.get("charging"):
+            problems.append("charging")
+        if ro.get("touchAlarm"):
+            problems.append("touch alarm")
+        if sat >= 0.005:
+            problems.append(f"saturation {sat:.3%}")
+        if after is None:
+            problems.append("comb not resolved after the change")
+        elif sig1 > 0.9 * sig0:
+            problems.append(f"edge blur not reduced by >= 10 % ({sig0:.2f} -> {sig1:.2f} px)")
+        kept = not problems
+        self.phase("beam_energy", hv_from=plan["start"], hv_to=plan["target"], schema=plan,
+                   edge_sigma_before_px=sig0, edge_sigma_after_px=sig1,
+                   charging=bool(ro.get("charging")), saturated_fraction=sat,
+                   sharpness_before=sharpness(frame.image), sharpness_after=sharpness(new.image),
+                   kept=kept, problems=problems)
+        if not kept:
+            self.s.set(**restore)  # the pre-change frame was taken in this state
+            return frame, target
+        return new, replace(target, angle_deg=angle)
 
     def adapt(self, frame: Frame, target: Region, steps: int, label: str,
               factor: float | None = None) -> tuple[Frame, Region]:

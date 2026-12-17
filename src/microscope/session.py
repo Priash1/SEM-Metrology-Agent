@@ -185,9 +185,14 @@ def open_sandbox(
     recorder: Recorder | None = None,
     specimen: str | None = None,
     seed: int | None = None,
+    allow_beam_energy: bool = False,
 ) -> tuple[ManagedSession, Any]:
-    """Open one guarded, unscored sandbox session. Returns (session, client)."""
-    from src.microscope.guard import SandboxPolicy, SessionRegistry, install_guard
+    """Open one guarded, unscored sandbox session. Returns (session, client).
+
+    ``allow_beam_energy`` swaps in ``beam_energy_policy`` (default policy plus
+    bounded ``hv``) before the session exists; nothing else changes.
+    """
+    from src.microscope.guard import SandboxPolicy, SessionRegistry, beam_energy_policy, install_guard
     from src.microscope.sem_client import SEMClientError, _connect
 
     url = os.getenv("SEMTWIN_URL", "").strip()
@@ -199,6 +204,8 @@ def open_sandbox(
     if transport is None:  # pragma: no cover - _connect always installs it
         transport = install_guard(client, SandboxPolicy(), SessionRegistry())
     transport.on_request = budget.charge_http
+    if allow_beam_energy:
+        transport.policy = beam_energy_policy()
     raw = client.session(specimen=specimen, seed=seed)
     if not transport.registry.is_live(raw.id):
         client.close()

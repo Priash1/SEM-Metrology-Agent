@@ -146,6 +146,7 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
     agreement = None
     gate = analysis.get("gate_methods") or list(method_values)
     alternatives = {}
+    rejected_offsets: dict[str, float] = {}
     if value_px is not None:
         others = [v for n, v in method_values.items()
                   if n != primary_name and n in gate and v is not None]
@@ -154,6 +155,8 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
         # offset is reported as an unvalidated systematic, not averaged in.
         alternatives = {n: (v - value_px) / value_px for n, v in method_values.items()
                         if n in (analysis.get("alternative_definitions") or []) and v is not None}
+        rejected_offsets = {n: (v - value_px) / value_px for n, v in method_values.items()
+                            if n in (analysis.get("rejected_definitions") or {}) and v is not None}
         if others:
             agreement = max(abs(v - value_px) for v in others) / value_px
             check("edge_definition_agreement_rel", agreement <= tol, round(agreement, 5), tol,
@@ -214,6 +217,19 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
         u_floor = SUBPIXEL_FLOOR_PX / value_px
         components = {"within_frame_precision": u_precision, "edge_definition": u_definition,
                       "subpixel_floor_assumed": u_floor}
+        grid = analysis.get("grid_lock")
+        if grid and grid.get("u_edge_pair_px") is not None:
+            # Edges rendered on the pixel grid: a width/gap is a difference of
+            # two quantised edges; a same-type pitch spreads it over the units.
+            u_pair = grid["u_edge_pair_px"]
+            if quantity == "unit_period":
+                units = max(1.0, analysis["n_bands"] / max(1, k or 1) - 1)
+                u_q = u_pair / units
+            elif quantity == "adjacent_spacing":
+                u_q = u_pair / sqrt(2)
+            else:
+                u_q = u_pair
+            components["pixel_grid_quantisation"] = u_q / value_px
         repeat = None
         if frames:
             vals = [f["value_px"] for f in frames if f.get("value_px")]
@@ -264,6 +280,9 @@ def decide(analysis: dict[str, Any], quantity: str, selector: str, tolerance_rel
         "edge_model": analysis.get("edge_model"),
         "gate_methods": gate,
         "alternative_definition_offsets_rel": alternatives,
+        "rejected_definitions": {n: dict(info, offset_rel=(rejected_offsets.get(n) if value_px is not None else None))
+                                 for n, info in (analysis.get("rejected_definitions") or {}).items()},
+        "grid_lock": analysis.get("grid_lock"),
         "uncertainty": {
             "components_rel": components,
             "combined_standard_rel": u_c,

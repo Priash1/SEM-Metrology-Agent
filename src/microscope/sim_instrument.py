@@ -104,7 +104,12 @@ CONTROLS = {
     "stigX": (-1.0, 1.0), "stigY": (-1.0, 1.0),
     "contrast": (0.0, 1.0), "brightness": (0.0, 1.0),
     "dwell": (1e-7, 1e-4), "srot": (-pi, pi),
+    "hv": (1000.0, 30000.0),  # volts
 }
+UNITS = {"srot": "rad", "hv": "V"}
+# Optional SE edge spread from the interaction volume (15 kV reference, scaled
+# with the Kanaya-Okayama electron range ~ E^1.67). Off by default so that
+# existing benchmarks are unchanged.
 
 
 class SimulatedSEM:
@@ -112,7 +117,14 @@ class SimulatedSEM:
 
     clock = {"mode": "simulated", "scale": 1.0}
 
-    def __init__(self, seed: int = 1, noise_scale: float = 1.0, stig_scale_m: float = 60e-6) -> None:
+    def __init__(self, seed: int = 1, noise_scale: float = 1.0, stig_scale_m: float = 60e-6,
+                 subsample: int = 2, charging_below_v: float | None = None,
+                 interaction_sigma_15kv_m: float = 0.0) -> None:
+        # subsample = 1 point-samples the geometry at pixel centres, so every
+        # edge is locked to the pixel grid (as observed on live sandbox frames).
+        self.subsample = int(subsample)
+        self.charging_below_v = charging_below_v  # test hook: charging at low beam energy
+        self.interaction_sigma_15kv_m = float(interaction_sigma_15kv_m)
         self.seed = seed
         self.specimen = make_specimen(seed)
         self.noise_scale = noise_scale
@@ -120,7 +132,7 @@ class SimulatedSEM:
         self.values = {
             "mag": 300.0, "focus": 0.0112, "stageX": 0.0, "stageY": 0.0,
             "stigX": 0.0, "stigY": 0.0, "contrast": 0.5, "brightness": 0.5,
-            "dwell": 1e-6, "srot": 0.0,
+            "dwell": 1e-6, "srot": 0.0, "hv": 15000.0,
         }
         self.t = 0.0
         self.frames = 0
@@ -130,7 +142,7 @@ class SimulatedSEM:
     def schema(self) -> dict:
         return {
             "controls": [
-                {"key": k, "kind": "number", "unit": "", "min": lo, "max": hi, "value": self.values[k]}
+                {"key": k, "kind": "number", "unit": UNITS.get(k, ""), "min": lo, "max": hi, "value": self.values[k]}
                 for k, (lo, hi) in CONTROLS.items()
             ],
             "actions": [],
@@ -152,8 +164,12 @@ class SimulatedSEM:
                       "tilt": 0, "rot": 0},
             "scan": {"frame": self.frames},
             "panel": {"lensMeta": f"sample WD 10.00 mm · DoF ≈ {dof * 1e6:.1f} µm"},
-            "touchAlarm": False, "charging": False,
+            "touchAlarm": False, "charging": self._charging(),
+            "hv": self.values["hv"], "landing": self.values["hv"],
         }
+
+    def _charging(self) -> bool:
+        return self.charging_below_v is not None and self.values["hv"] < self.charging_below_v
 
     def state(self) -> dict:
         return {"readouts": self.readouts(), "controls": self.get()}
@@ -210,6 +226,22 @@ class SimulatedSEM:
         self._extras(m, xs, ys, px, py, half)
         return self._dust(m, x1, y1)
 
+    def _mask2d(self, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        """Structure mask on arbitrary (rotated) sample coordinates."""
+        s = self.specimen
+        dx, dy = xs - s.center[0], ys - s.center[1]
+        c, si = cos(-s.angle_rad), sin(-s.angle_rad)
+        px, py = c * dx - si * dy, si * dx + c * dy
+        half = s.length / 2
+        flat = s.edges.ravel()
+        m = np.zeros(xs.shape, dtype=bool)
+        for shift in ((0.0,) if not s.twin else (0.0, s.twin)):
+            self._comb(m, px, py - shift, half, flat)
+        self._extras(m, xs, ys, px, py, half)
+        for x0, y0, r in s.dust:
+            m |= (xs - x0) ** 2 + (ys - y0) ** 2 < r * r
+        return m
+
     def _comb(self, m: np.ndarray, px: np.ndarray, py: np.ndarray, half: float, flat: np.ndarray) -> None:
         s = self.specimen
         near = (np.abs(py) < half + s.spine + 1e-6) & (px >= flat[0] - 7e-6) & (px <= flat[-1] + 7e-6)
@@ -255,12 +287,22 @@ class SimulatedSEM:
     def _render(self) -> np.ndarray:
         v = self.values
         pixel = HFW_CONSTANT_M / v["mag"] / WIDTH
-        sub = 2
+        sub = self.subsample
         u = (np.arange(WIDTH * sub) + 0.5) / sub - 0.5
         w = (np.arange(HEIGHT * sub) + 0.5) / sub - 0.5
-        xs = v["stageX"] + (u[None, :] - (WIDTH - 1) / 2) * pixel
-        ys = v["stageY"] - (w[:, None] - (HEIGHT - 1) / 2) * pixel
-        mask = self._mask(xs[0], ys[:, 0])
+        rot = float(v.get("srot", 0.0))
+        if abs(rot) < 1e-9:
+            xs = v["stageX"] + (u[None, :] - (WIDTH - 1) / 2) * pixel
+            ys = v["stageY"] - (w[:, None] - (HEIGHT - 1) / 2) * pixel
+            mask = self._mask(xs[0], ys[:, 0])
+        else:
+            # Scan rotation (radians): the raster turns about the field centre.
+            du = (u[None, :] - (WIDTH - 1) / 2) * pixel
+            dw = (w[:, None] - (HEIGHT - 1) / 2) * pixel
+            c, si = cos(rot), sin(rot)
+            xs = v["stageX"] + c * du - si * dw
+            ys = v["stageY"] - (si * du + c * dw)
+            mask = self._mask2d(xs, ys)
         cover = mask.reshape(HEIGHT, sub, WIDTH, sub).mean(axis=(1, 3)).astype(np.float32)
         # Mirror x so the stage convention matches the official semtwin docs:
         # increasing stageX moves image content right, stageY moves it down.
@@ -288,8 +330,9 @@ class SimulatedSEM:
         ax = (v["stigX"] - s.stig0[0]) * self.stig_scale_m
         ay = (v["stigY"] - s.stig0[1]) * self.stig_scale_m
         split, phi = hypot(ax, ay), 0.5 * atan2(ay, ax)
-        s1 = hypot(PROBE_SIGMA_M, APERTURE_RAD * (defocus + split)) / pixel
-        s2 = hypot(PROBE_SIGMA_M, APERTURE_RAD * (defocus - split)) / pixel
+        beam = hypot(PROBE_SIGMA_M, self.interaction_sigma_15kv_m * (v["hv"] / 15000.0) ** 1.67)
+        s1 = hypot(beam, APERTURE_RAD * (defocus + split)) / pixel
+        s2 = hypot(beam, APERTURE_RAD * (defocus - split)) / pixel
         if max(s1, s2) < 0.3:
             return image
         pad = int(min(3 * max(s1, s2), 256)) + 8

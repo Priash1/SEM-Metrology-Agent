@@ -1,5 +1,37 @@
 # Progress — 2026-12-17
 
+## Final MEMS status (live, seed 101)
+
+| Task | Result |
+| --- | --- |
+| Pitch | Internally accepted, 16.9657 µm, U 0.23 % |
+| Width | Internally accepted, 3.9763 µm, U 1.17 % (1449×, 2° scan dither) |
+| Gap | Rejected: internal U 4.77 %, definition agreement 3.74 % (limit 3 %) |
+
+- **Beam-energy experiment (gap only):**
+  - 5 kV was applied and edge blur fell by 23 %, with no charging.
+  - The change was reverted by an absolute saturation rule. That rule was badly designed: the 15 kV baseline frame is itself 4.3 % clipped.
+  - The projected result at 5 kV still fails, at ≈ 3.9 %.
+- **Decision:** the limitation is documented and we are moving on.
+- **Known limitations:**
+  - 4.3 % clipped rims; saturation is not a validation gate.
+  - The scale is not validated; there is a 0.25 % magnification drift.
+- **Tests:** 147 offline tests pass.
+
+Details: VALIDATION_REPORT §000000.
+
+## Width / narrow gap optimisation (offline-tested before the live runs)
+
+- **Edge definition:** the plateau definition was rejected by a physical-consistency test on live frames.
+- **Grid lock:** found on live frames; a measured `pixel_grid_quantisation` term was added.
+- **Dithering:** verified, reversible 2° scan-rotation dithering for width and gap tasks only.
+- **Angle:** sub-0.01° angle refinement.
+- **Zoom:** width/gap zoom of ≈ 1440×, with the comb overlap kept inside the field.
+- **Offline result:** narrow gap accepted on 2/2 point-sampled synthetic runs (true error −1.7 % and −1.0 %).
+- **Live pitch:** still accepted on every saved live frame.
+
+Details: VALIDATION_REPORT §00000.
+
 ## Live MEMS pitch accepted (seed 101)
 
 **Live pitch run `sandbox_run_20261217T165235_662937Z` (seed 101, 45 actions): accepted, 16.966 µm, internal U (k=2) 0.23 %.** The right comb was identified by connectivity (moving = L, attached to the perforated shuttle). Zoom was 300× → 637× (finger 21 px). Three fresh frames agree to 0.008 %; autocorrelation, Fourier and moving vs fixed agree to ≤ 0.13 %; all 12 checks pass. Across magnifications the pitch drifts monotonically: 17.008 µm (397×, saved), 16.980 (545×), 16.966 (637×), a 0.25 % spread. This is consistent with a magnification-dependent scale. It is not in the internal U, the scale is unverified, and accuracy is not validated.

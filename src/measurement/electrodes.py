@@ -32,7 +32,7 @@ from scipy.special import erf
 
 from src.measurement.profiles import contour_edges
 
-EDGE_METHODS = ("threshold", "gradient", "erf")
+EDGE_METHODS = ("threshold", "gradient", "erf", "area")
 PRIMARY = "gradient"
 ALL_METHODS = EDGE_METHODS + ("contour", "plateau")
 SIGMA_TO_10_90 = 2.5631  # 10-90 % width of an error-function edge, in sigma
@@ -217,12 +217,43 @@ def _erf_fit(p: NDArray, x0: float, half: float, rising: bool,
     return float(fit_x0), float(abs(fit_sigma))
 
 
+def _area_edge(raw: NDArray, lim: int, k_peak: int, trough: float, top: float, sign: int) -> float | None:
+    """Area-coverage edge: the boundary implied by the fractional coverage of
+    the flank samples between the last trench-level sample and the rim peak
+    (or the plateau). Blur conserves area, so the estimate does not depend on
+    the edge sharpness; with SE edge brightening inside the material, the
+    outer flank (trench -> rim peak) is the boundary transition."""
+    span = top - trough
+    if span <= 0:
+        return None
+    floor = trough + 0.05 * span
+    i = k_peak
+    while 0 <= i - sign < len(raw) and (i - sign - lim) * sign >= 0 and raw[i - sign] > floor:
+        i -= sign
+    lo, hi = sorted((i, k_peak))
+    frac = np.clip((raw[lo:hi + 1] - trough) / span, 0.0, 1.0)
+    return float(k_peak + 0.5 - frac.sum()) if sign > 0 else float(k_peak - 0.5 + frac.sum())
+
+
+def _outer_limit(raw: NDArray, lim: int, k_peak: int, trough: float, top: float, sign: int) -> float:
+    """Outermost admissible boundary position: half a sample beyond the last
+    sample that is clearly above trench level (outer samples read pure
+    trench, so a boundary further out would contradict the data)."""
+    floor = trough + 0.05 * max(top - trough, 1e-12)
+    i = k_peak
+    while 0 <= i - sign < len(raw) and (i - sign - lim) * sign >= 0 and raw[i - sign] > floor:
+        i -= sign
+    return i - 0.5 * sign
+
+
 def locate_edges(profile: NDArray, bands: list[tuple[int, int]], low: float, high: float) -> dict[str, Any]:
-    """Three independent subpixel estimates of both edges of every band."""
-    p = gaussian_filter1d(np.asarray(profile, float), 0.7, mode="nearest")
+    """Four independent subpixel estimates of both edges of every band."""
+    raw = np.asarray(profile, float)
+    p = gaussian_filter1d(raw, 0.7, mode="nearest")
     d = gaussian_filter1d(np.asarray(profile, float), 1.0, order=1, mode="nearest")
     n = len(p)
     out = {m: [] for m in EDGE_METHODS + ("plateau",)}
+    beyond = {m: [0, 0] for m in EDGE_METHODS + ("plateau",)}  # [edges beyond limit, edges]
     sigmas: list[float] = []
     rims: list[bool] = []
     for j, (i0, i1) in enumerate(bands):
@@ -260,7 +291,19 @@ def locate_edges(profile: NDArray, bands: list[tuple[int, int]], low: float, hig
             half = max(3.0, 0.45 * min(abs(b - a), (i1 - i0)))
             fit = (_erf_fit(p, x50, half, rising=sign > 0, inner=k_peak if rim else None)
                    if x50 is not None else None)
-            res[side] = (x50, xg, fit, x_plateau)
+            if rim:
+                lo_k, hi_k = max(0, k_peak - 1), min(n - 1, k_peak + 1)
+                top = float(np.max(raw[lo_k:hi_k + 1]))
+                k_top = lo_k + int(np.argmax(raw[lo_k:hi_k + 1]))
+            else:
+                top, k_top = plateau, k_peak
+            xa = _area_edge(raw, a, k_top, trough, top, sign)
+            res[side] = (x50, xg, fit, xa, x_plateau)
+            limit = _outer_limit(raw, a, k_top, trough, top, sign)
+            for m, x in zip(EDGE_METHODS + ("plateau",), (x50, xg, fit[0] if fit else None, xa, x_plateau)):
+                if x is not None:
+                    beyond[m][1] += 1
+                    beyond[m][0] += int((x - limit) * sign < -0.25)
             rims.append(rim)
             if fit is not None:
                 sigmas.append(fit[1])
@@ -271,7 +314,8 @@ def locate_edges(profile: NDArray, bands: list[tuple[int, int]], low: float, hig
                 rv = rv[0] if rv else None
             out[m].append((lv, rv) if lv is not None and rv is not None and lv < rv else None)
     return {"edges": out, "erf_sigmas": sigmas,
-            "rim_fraction": float(np.mean(rims)) if rims else 0.0}
+            "rim_fraction": float(np.mean(rims)) if rims else 0.0,
+            "beyond_trench_fraction": {m: (b[0] / b[1] if b[1] else None) for m, b in beyond.items()}}
 
 
 def _contour_bands(strip: NDArray, polarity: str) -> list[tuple[float, float]]:
@@ -405,6 +449,7 @@ def analyze_bands(
     s0 = float(sampled["s"][0])
 
     per_strip = {m: [] for m in ALL_METHODS}
+    beyond_all: dict[str, list[float]] = {m: [] for m in EDGE_METHODS + ("plateau",)}
     sigmas: list[float] = []
     rim_fractions: list[float] = []
     for strip_profile, strip_img in zip(profiles, sampled["strips"]):
@@ -413,6 +458,8 @@ def analyze_bands(
         rim_fractions.append(located["rim_fraction"])
         for m in EDGE_METHODS + ("plateau",):
             per_strip[m].append(located["edges"][m])
+            if located["beyond_trench_fraction"][m] is not None:
+                beyond_all[m].append(located["beyond_trench_fraction"][m])
         contours = _contour_bands(sign * strip_img, "bright")
         matched = []
         for i0, i1 in bands:
@@ -457,6 +504,17 @@ def analyze_bands(
     # Methods that estimate the *same* edge definition gate the result; the
     # others are alternative definitions, reported as a systematic offset.
     gate = list(EDGE_METHODS) if edge_model == "rim" else list(EDGE_METHODS) + ["contour"]
+    beyond = {m: (float(np.mean(v)) if v else None) for m, v in beyond_all.items()}
+    # A definition that places most boundaries inside samples reading pure
+    # trench contradicts the data (possible only with sharp edges, where the
+    # transition spans ~1-2 samples). It is set aside, never silently: the
+    # evidence and its offset stay in the result.
+    sharp = sigma is not None and sigma * SIGMA_TO_10_90 <= 3.0
+    rejected = {m: {"beyond_trench_fraction": beyond[m],
+                    "reason": "places most edges inside samples that read pure trench level"}
+                for m in ("plateau",) if edge_model == "rim" and sharp and (beyond[m] or 0) > 0.5}
+    grid = _grid_lock(locate_edges(pooled, bands, low, high)["edges"].get(PRIMARY) or [],
+                      sampled, s0)
     return {
         "polarity": polarity,
         "primary_method": PRIMARY if methods.get(PRIMARY) else "threshold",
@@ -470,7 +528,10 @@ def analyze_bands(
         "fourier_period_px": profile_period_px(pooled),
         "gate_methods": gate,
         "alternative_definitions": [m for m in ALL_METHODS if m not in gate and m != "plateau"]
-                                   + (["plateau"] if edge_model == "rim" else []),
+                                   + (["plateau"] if edge_model == "rim" and "plateau" not in rejected else []),
+        "rejected_definitions": rejected,
+        "beyond_trench_fraction": beyond,
+        "grid_lock": grid,
         "methods": summary,
         "per_band_px": {
             m: {kk: [None if not np.isfinite(v) else float(v) for v in methods[m][kk]]
@@ -512,6 +573,40 @@ def unit_period_fit(centers: NDArray, k: int) -> float | None:
         pair = [(c[j] - c[i]) / (j - i) for a, i in enumerate(idx) for j in idx[a + 1:]]
         slopes.append(float(np.median(pair)))
     return float(np.mean(slopes)) if slopes else None
+
+
+def _grid_lock(edges: list[tuple[float, float] | None], sampled: dict[str, Any], s0: float) -> dict[str, Any]:
+    """How strongly edge positions are locked to the pixel grid.
+
+    Live sandbox frames render every edge at the same sub-pixel phase, so a
+    width or gap is quantised (error up to +-1 px, sd ~0.41 px) and averaging
+    over aligned fingers does not reduce it. R = phase concentration of the
+    edges on the image axis across the bands (1 = locked, 0 = uniform). With
+    slanted bands each edge crosses ``cycles`` pixel phases along the sampled
+    length, which dithers the quantisation away (slanted-edge method).
+    """
+    normal = np.asarray(sampled["normal"], float)
+    along = np.asarray(sampled["along"], float)
+    center = np.asarray(sampled["center"], float)
+    geo = sampled["geometry"]
+    t_mid = float(np.mean([g["t_center"] for g in geo]))
+    t_len = float(max(g["t_center"] + g["t_halfwidth"] for g in geo)
+                  - min(g["t_center"] - g["t_halfwidth"] for g in geo))
+    axis = 1 if abs(normal[1]) >= abs(normal[0]) else 0  # image rows or columns
+    cycles = t_len * abs(along[axis])
+    # Rising and falling edges are locked separately (their phases differ by
+    # the fractional width), so the concentration is taken per polarity.
+    rs = []
+    for side in (0, 1):
+        pos = [center[axis] + (s0 + e[side]) * normal[axis] + t_mid * along[axis]
+               for e in edges if e is not None]
+        if len(pos) >= 3:
+            rs.append(float(abs(np.mean(np.exp(2j * np.pi * np.asarray(pos))))))
+    r = float(np.mean(rs)) if rs else None
+    eff = (1.0 / cycles if cycles >= 1.0 else (r if r is not None else 1.0))
+    eff = float(min(1.0, eff))
+    return {"phase_concentration": r, "dither_cycles": float(cycles), "effective_lock": eff,
+            "u_edge_pair_px": 0.41 * eff}
 
 
 def _summarize(data: dict[str, Any], k: int | None) -> dict[str, Any]:

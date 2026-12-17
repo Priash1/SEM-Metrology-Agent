@@ -4,6 +4,123 @@ Date: 2026-12-17 (updated after the first live sandbox run). All results come fr
 project's **own independent synthetic SEM** (`src/microscope/sim_instrument.py`), not the
 competition simulator or a real instrument.
 
+## 000000. Final live MEMS status (seed 101, 2026-12-17)
+
+| Task | Run | Status | Value | Internal U (k=2) | Actions |
+| --- | --- | --- | --- | --- | --- |
+| um-mems-pitch | `sandbox_run_20261217T165235_662937Z` | **internally accepted** | 16.9657 µm | 0.23 % | 45 |
+| um-mems-width | `sandbox_run_20261217T173710_912506Z` | **internally accepted** | 3.9763 µm | 1.17 % | 55 |
+| um-mems-gap | `sandbox_run_20261217T181005_904383Z` (latest) | **rejected** | candidate 0.8728 µm | 4.77 % (limit 3 %) | 77 |
+
+"Internally accepted" means that every validation check passed. It does not mean accuracy has been validated: the instrument scale is not checked against a reference, and the internal U does not prove accuracy.
+
+**Width run (1449×, 2° scan dither).**
+- Dithering removed the grid lock: effective lock 0.05, down from about 1.0 on undithered frames.
+- The three frames agree to 0.01 %.
+- Threshold, gradient and area agree within 0.9 %.
+- The plateau definition differs by +8.7 %. It is reported as `definition_limited` and is not in U.
+
+**Gap rejection: root cause.**
+- All runs were at 1449×; the gap is 10.2 px, so sampling passes.
+- The only failing checks are:
+  - `edge_definition_agreement_rel`: 3.61–4.04 % across runs (3.74 % in the latest);
+  - `expanded_internal_uncertainty_rel`.
+- The disagreement is a uniform per-edge offset between definitions:
+  - Max-gradient edges sit about 0.17 px (≈ 15 nm) further inside the material than threshold and area edges.
+  - Width + narrow gap is 56.66 px for every definition.
+  - The offset is 0.75 % of the width but 3.6 % of the 0.84 µm gap.
+- This offset was hidden at 637×, where grid-locked edges snapped every definition to pixel midpoints. Dithering exposed it.
+- It is constant in nm and grows with SE edge blur, so neither magnification nor extra frames can remove it. Three reacquisitions gave 3.74, 4.04 and 3.61 %.
+
+**Beam-energy experiment (latest gap run).**
+- Schema check passed: `hv` {1000–30000 V}, readout 15000 V.
+- 5 kV was applied, followed by a refocus and stigmation check.
+- Edge blur σ fell from 1.22 to 0.94 px (**−23 %**). There was no charging and no touch alarm. Sharpness dropped from 72 to 33 (lower SE contrast/SNR).
+- The change was **reverted**: the absolute saturation criterion (0.53 % > 0.5 %) fired. That criterion was badly designed, because the 15 kV baseline frame is itself 4.27 % saturated. A relative rule ("not worse than baseline") would have kept 5 kV.
+- Even so, the projected result at 5 kV fails: the definition offset scales with blur, giving agreement ≈ 2.9 % and expanded U ≈ 3.9 % > 3 %. Passing would need roughly 45 % less blur (≈ 8 nm per edge). The 5 kV frames were not saved, so this projection cannot be verified offline.
+- **Conclusion:** the 3 % narrow gap is limited by SE-rim edge definition at this instrument blur. The rejection is correct. Thresholds are unchanged.
+
+**Saturation, clipping and calibration limitations (apply to the accepted width as well).**
+- 4.2–4.3 % of pixels in every 1449× live frame are clipped at 65535 (bright rims). `calibration_checks.saturation_ok` = false in the width and gap runs.
+- `decide` does not gate on saturation, so the width was accepted with clipped rims.
+- Clipping the saved gap frame further shifts the gap from 9.85 to 9.01 px and makes the definitions agree artificially. Clipping is therefore an uncontrolled bias, and must never be used as a "fix".
+- **Not done (future work):** a relative saturation rule in the beam step, lower contrast to avoid clipping, and saturation as a validation gate (this would be a tightening).
+- The scale is not validated against a reference: `scale_validated_against_reference` = false. The pitch drifts by 0.25 % between 397× and 637×.
+
+**Offline tests:** 147 passed (`python -m pytest -q`), including:
+- `tests/test_width_gap.py` (10 tests);
+- `tests/test_beam_energy.py` (18 tests): `hv` schema checks, the bounded guard policy, the reacquire stop, and beam-step keep and revert.
+
+## 00000. Width / narrow gap: findings and changes (offline; not yet run live)
+
+**Status (superseded by §000000):** this section records the offline-tested state before the width and gap live runs. Every saved live frame (397–637×) is still correctly rejected for width and gap. The reason is sampling: the narrow gap is only 2.8–4.1 px, and the gate needs 8 px. Pitch is unchanged and still accepted on every saved live frame (U 0.27–0.41 %).
+
+**1. Edge definition and SE edge brightening.**
+- Live finger profiles have a bright rim inside the material (trench ≈ 20, interior ≈ 70, rim ≈ 180–195, in 8-bit units).
+- A physical-consistency test now runs on every edge. It asks whether an edge lies more than 0.25 px beyond the outermost sample that is above trench level.
+- Results on live frames:
+  - The 50 %-of-plateau definition fails this test for 50–88 % of edges.
+  - The threshold, gradient, erf and area definitions fail for 0 %.
+- The plateau definition is therefore set aside as contradicted by the data (`rejected_definitions`). Its offset is still reported.
+- Most of the earlier "≈ 9 % width / 40–50 % gap systematic" came from this inconsistent definition.
+- The remaining spread between consistent definitions is about 0.3–0.9 px per gap. It stays in the `edge_definition_agreement_rel` gate.
+- On clean synthetic data the test never fires (`test_consistency_rule_does_not_reject_on_clean_synthetic`). It can only falsify a definition; it never picks one.
+
+**2. The live frames are grid-locked.**
+- Within one live frame, all edges of one polarity share the same sub-pixel phase (phase concentration R = 0.88–0.99). So averaging along a finger does not reduce quantisation.
+- As a result, widths take two values 1 px apart, and each edge carries up to ±1 px of quantisation error.
+- A new uncertainty component, `pixel_grid_quantisation`, follows the measured lock: 0.41 px × lock per edge pair. It is about 2 % of the width and about 10 % of the gap at 545–637×.
+
+**3. Slanted-edge dithering (`WorkflowConfig.scan_dither_deg` = 2°; width and gap tasks only).**
+- At the final magnification, the scan rotation (`srot`) is turned by 2°. The unit is inferred only from the control's own schema: radians if |max| ≤ 2π, degrees if ≥ 90. Otherwise the control is not written.
+- The rotation is kept only if the finger angle, measured with the new sub-0.01° `refine_angle`, turned by 1–3°. Otherwise `srot` is reverted and the pre-rotation frame is used.
+- Cost: 2 writes + 1 frame (3 actions in the worst-case bound, now 150 < 153 usable).
+- Effect on a point-sampled synthetic comb:
+
+  | | Lock | Width quantisation term |
+  | --- | --- | --- |
+  | Without rotation | 1.00 | 0.020 |
+  | With 2° rotation | 0.06 | 0.010 |
+
+- Dithering removes quantisation only. It does not remove the definition spread on the gap.
+
+**4. Magnification for width and gap.**
+- `plan_zoom` already aimed at 35 px across the narrowest feature, capped by ≥ 3.2 repeat units.
+- New: for comb width and gap, the overlap plus the finger reach at both ends must stay within 85 % of the field along the fingers. This keeps the moving/fixed labels determinable.
+- Plan factors computed from the saved live frames:
+
+  | Run | Saved frame | Plan factor | Implied magnification | Narrow gap |
+  | --- | --- | --- | --- | --- |
+  | 165235 | 637× | 2.26 | ≈ 1440× | ≈ 9.2 px |
+  | 160202 | 545× | 2.65 | ≈ 1440× | ≈ 9.5 px |
+
+**5. Offline end-to-end check (point-sampled synthetic SEM, official width and gap specs).**
+
+| Task | Seed | Final magnification | Dither (commanded → measured) | Result | Actions |
+| --- | --- | --- | --- | --- | --- |
+| Narrow gap | 3 | 1284× | 2° → 1.99° | accepted; true error −1.7 %, U 1.5 % | 50 |
+| Narrow gap | 9 | 1433× | 2° → 1.97° | accepted; true error −1.0 %, U 0.9 % | 62 |
+| Width | 3, 9 | — | — | rejected as ambiguous ("2 distinct populations") | — |
+
+The width rejection is correct: our synthetic specimens have genuinely different widths for moving and fixed fingers.
+
+**6. Live seed-101 expectation (not a result).**
+- Area-coverage estimates from saved frames: width + narrow gap = 4.85 µm in every frame, with width ≈ 3.93–4.04 µm and gap ≈ 0.79–0.93 µm.
+- The live gap may still be rejected at ≈ 1440×: a 0.5 px definition spread on a 9 px gap is about 5 %, above the 3 % tolerance. If so, that is a true limit of SE-rim edge definition, not a pipeline failure.
+- Width (≈ 47 px at ≈ 1440×) is expected to pass the sampling and quantisation gates.
+
+**Tests:** `tests/test_width_gap.py` (10 tests). They cover:
+- `srot` unit inference;
+- `refine_angle`;
+- grid-lock detection and its removal by slant;
+- that the quantisation term follows the lock;
+- plateau rejection on saved live frames;
+- no rejection on clean synthetic data;
+- width and gap error bounds;
+- the overlap-in-field zoom rule;
+- pitch zoom unchanged;
+- simulator `srot`.
+
 ## 0000. Live pitch accepted
 
 **Live pitch run `sandbox_run_20261217T165235_662937Z` (seed 101, 45 actions): accepted, 16.966 µm, internal U (k=2) 0.23 %.** The right comb was identified by connectivity (moving = L, attached to the perforated shuttle). Zoom was 300× → 637× (finger 21 px). Three fresh frames agree to 0.008 %; autocorrelation, Fourier and moving vs fixed agree to ≤ 0.13 %; all 12 checks pass. Across magnifications the pitch drifts monotonically: 17.008 µm (397×, saved), 16.980 (545×), 16.966 (637×), a 0.25 % spread. This is consistent with a magnification-dependent scale. It is not in the internal U, the scale is unverified, and accuracy is not validated.

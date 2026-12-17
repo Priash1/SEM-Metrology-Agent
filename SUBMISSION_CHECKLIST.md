@@ -29,6 +29,22 @@ but does not make it.
   - `measurement.pitch_cross_check` (autocorrelation, Fourier, moving vs fixed);
   - the `plan` phases (zoom to about 600×);
   - `reprocess/` overlays (red lines only inside the finger overlap).
+- [ ] Width, then gap (seed 101): `python main.py --mode sandbox-run --challenge-json official_challenges.json --task-id um-mems-width --sandbox-seed 101` (same command with `um-mems-gap`). In `result.json`, check:
+  - `phases` → `inspect.srot_schema` (unit range);
+  - `plan` (factor ≈ 2.3, final magnification ≈ 1400–1700×);
+  - `scan_dither` (`kept`, `turned_deg` ≈ 2);
+  - `measurement.grid_lock.effective_lock` (low once dithered);
+  - `measurement.rejected_definitions`;
+  - `measurement.uncertainty.components_rel`.
+- [x] Live seed-101 results recorded (VALIDATION_REPORT §000000):
+  - pitch accepted, 16.9657 µm;
+  - width accepted, 3.9763 µm;
+  - gap rejected, U 4.77 %, definition-limited.
+- [x] The gap beam-energy test ran (5 kV, blur −23 %, reverted by the saturation rule). The limitation is documented; no further gap runs are planned.
+- [ ] Known limitations to state in any write-up:
+  - 4.3 % clipped rims in the 1449× frames, and saturation is not a validation gate;
+  - the scale is not validated against a reference;
+  - the pitch drifts 0.25 % across magnifications.
 - [ ] Record outcomes in VALIDATION_REPORT.md section 4
 
 ## C. Before any scored run (team decision, not part of this work)
