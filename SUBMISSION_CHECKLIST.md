@@ -9,10 +9,12 @@ but does not make it.
 
 | Item | Status |
 | --- | --- |
-| Code on branch `feature/priash-ai` | Working tree updated; not yet committed |
-| README with reproducible commands | Done |
-| ~2-minute video | **Not recorded.** Script and shot list in DEMO_SCRIPT.md |
-| 1–2 page summary | Not written; draw on VALIDATION_REPORT.md and TASK_COVERAGE.md |
+| Code on branch `feature/priash-ai` | Code: commit 7b666b4. Final documentation (README, summary, demo script, checklist, validation report): the following commit |
+| README with reproducible commands | Done. The Status section has the live results and limitations |
+| ~2-minute video | **Not recorded.** The script, timestamps and asset list are in DEMO_SCRIPT.md (saved live runs only) |
+| 1–2 page summary | Done: FINAL_PROJECT_SUMMARY.md |
+| Offline tests | 147 passed (final run, 2026-12-17) |
+| Evidence images | Local only (`outputs/` is git-ignored). Keep the three run folders for the video |
 | Submission form | Not done (deadline per previous notes: 17 Dec 2026, 23:59 EST) |
 
 ## B. Before any live sandbox run

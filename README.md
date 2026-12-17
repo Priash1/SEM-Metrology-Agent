@@ -14,7 +14,9 @@ rejection, or send instrument commands.
 > **Safety.** The application cannot start, restart, submit or give up a scored challenge, or
 > register an operator. It also cannot modify sessions it did not create. These rules are
 > enforced at the HTTP transport (`src/microscope/guard.py`, an explicit allowlist that denies
-> unknown operations), and tests prove that refused requests are never transmitted.
+> unknown operations), and tests prove that refused requests are never transmitted. Beam energy
+> (`hv`) is not on the default allowlist. Only the sandbox narrow-gap task opts in, through a
+> separate policy that limits it to 3–15 kV.
 
 ## Install
 
@@ -76,10 +78,11 @@ Each run writes `outputs/runs/<run_id>/`:
 | Session | `src/microscope/session.py` | Schema-validated, budgeted writes; reconciles after an ambiguous failure instead of resending |
 | Offline twin | `src/microscope/sim_instrument.py` | Independent synthetic SEM with ground truth (not derived from the competition simulator) |
 | Detection | `src/detection/periodic_roi.py` | Fourier and phase-support periodic ROI finder |
-| Measurement | `src/measurement/electrodes.py` | Band segmentation; threshold, max-gradient and erf edges plus a 2-D contour cross-check; unit-cell and population detection |
+| Comb identification | `src/measurement/comb.py` | Finger overlap from the fingers' own extents; moving/fixed labels from attachment (connectivity); moving side = perforated shuttle; sub-0.01° angle refinement |
+| Measurement | `src/measurement/electrodes.py` | Band segmentation; threshold, max-gradient, erf and area-coverage edges, plus a 2-D contour cross-check; physical-consistency test of edge definitions; grid-lock (edge quantisation) measurement; unit-cell and population detection |
 | Decision | `src/measurement/decision.py` | Requested definition, sufficiency checks, internal uncertainty, accept or reject |
 | Task spec | `src/agent/spec.py` | Validated universal spec (structure, quantity, selector, tolerance, budget, locks) |
-| Workflow | `src/agent/workflow.py` | One recipe for every task; bounded reacquisition |
+| Workflow | `src/agent/workflow.py` | One recipe for every task; adaptive zoom; verified 2° scan-rotation dither (width/gap); schema-verified beam-energy step (narrow gap only); bounded reacquisition that stops when more frames cannot help |
 | Advisor | `src/agent/llm.py` | Claude Opus 5.5 structured outputs, refusal fallback, persistent cost ledger, $100 cap |
 
 Measurement definitions: **width** is the edge-to-edge extent of one electrode. **gap** is the
@@ -87,11 +90,25 @@ clearance between adjacent electrodes. **adjacent_spacing** is the centre distan
 neighbours. **unit_period** is the centre distance between equivalent electrodes one repeat
 apart. Alternating gaps and two electrode populations are detected, not assumed away.
 
-## Status
+## Status (2026-12-17)
 
-See [PROGRESS.md](PROGRESS.md), [TASK_COVERAGE.md](TASK_COVERAGE.md),
-[VALIDATION_REPORT.md](VALIDATION_REPORT.md), [DEMO_SCRIPT.md](DEMO_SCRIPT.md) and
-[SUBMISSION_CHECKLIST.md](SUBMISSION_CHECKLIST.md). In short: the software and offline
-validation are in place. The autonomous sandbox run has **not** yet been demonstrated because no
-live credentials were available in this development session. Accuracy against an independent
-reference has **not** been established.
+**Live sandbox results** (unscored sandbox, specimen `soimems`, seed 101; official MEMS task specs):
+
+| Task | Status | Value | Internal U (k=2) | Actions | Run |
+| --- | --- | --- | --- | --- | --- |
+| um-mems-pitch | internally accepted | 16.9657 µm | 0.23 % | 45 | `sandbox_run_20261217T165235_662937Z` |
+| um-mems-width | internally accepted | 3.9763 µm | 1.17 % | 55 | `sandbox_run_20261217T173710_912506Z` |
+| um-mems-gap | **rejected** | candidate 0.8728 µm | 4.77 % (limit 3 %) | 77 | `sandbox_run_20261217T181005_904383Z` |
+
+**What these results do and do not show**
+- "Internally accepted" means every built-in validation check passed. It does **not** mean accuracy against an independent reference: the pixel scale was not validated against a reference, and the internal uncertainty is not an accuracy claim.
+- The gap is rejected because the edge-definition agreement (3.74 %) and the internal U exceed the 3 % tolerance. Max-gradient and threshold/area edges differ by about 15 nm per edge.
+- A 5 kV beam-energy test cut the edge blur by 23 %, but was reverted by a saturation rule. A model-based estimate (not a measurement) puts the U at 5 kV near 3.9 %, still above tolerance; the 5 kV gap was never measured.
+- 4.2–4.3 % of pixels in the 1449× frames have clipped rims. Saturation is reported (`saturation_ok` = false) but is not a validation gate. This affects the accepted width as well.
+- The pitch shifts by 0.25 % between 397× and 637× (scale type). This is not included in U.
+- All three live runs used the deterministic advisor (`--advisor stub`), so no Claude calls were made.
+- Only 3 of the 16 official tasks have been run live. Three more are executable but untested live, and ten need analyzers that do not exist yet (see [TASK_COVERAGE.md](TASK_COVERAGE.md)).
+
+**Offline:** 147 tests pass (`python -m pytest -q`), including the transport-level safety tests.
+
+See [FINAL_PROJECT_SUMMARY.md](FINAL_PROJECT_SUMMARY.md), [VALIDATION_REPORT.md](VALIDATION_REPORT.md) (§000000 has the final live analysis), [PROGRESS.md](PROGRESS.md), [DEMO_SCRIPT.md](DEMO_SCRIPT.md) and [SUBMISSION_CHECKLIST.md](SUBMISSION_CHECKLIST.md). Run outputs (`outputs/`) are git-ignored and stay local.

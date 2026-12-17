@@ -16,7 +16,7 @@ competition simulator or a real instrument.
 
 **Width run (1449×, 2° scan dither).**
 - Dithering removed the grid lock: effective lock 0.05, down from about 1.0 on undithered frames.
-- The three frames agree to 0.01 %.
+- The three frames agree within 0.02 % (46.455–46.463 px).
 - Threshold, gradient and area agree within 0.9 %.
 - The plateau definition differs by +8.7 %. It is reported as `definition_limited` and is not in U.
 
@@ -37,7 +37,7 @@ competition simulator or a real instrument.
 - 5 kV was applied, followed by a refocus and stigmation check.
 - Edge blur σ fell from 1.22 to 0.94 px (**−23 %**). There was no charging and no touch alarm. Sharpness dropped from 72 to 33 (lower SE contrast/SNR).
 - The change was **reverted**: the absolute saturation criterion (0.53 % > 0.5 %) fired. That criterion was badly designed, because the 15 kV baseline frame is itself 4.27 % saturated. A relative rule ("not worse than baseline") would have kept 5 kV.
-- Even so, the projected result at 5 kV fails: the definition offset scales with blur, giving agreement ≈ 2.9 % and expanded U ≈ 3.9 % > 3 %. Passing would need roughly 45 % less blur (≈ 8 nm per edge). The 5 kV frames were not saved, so this projection cannot be verified offline.
+- **Estimate, not a measurement:** no gap was measured at 5 kV. If kept, the projected result at 5 kV would still fail: the definition offset scales with blur, giving agreement ≈ 2.9 % and expanded U ≈ 3.9 % > 3 %. Passing would need roughly 45 % less blur (≈ 8 nm per edge). The 5 kV frames were not saved, so this projection cannot be verified offline.
 - **Conclusion:** the 3 % narrow gap is limited by SE-rim edge definition at this instrument blur. The rejection is correct. Thresholds are unchanged.
 
 **Saturation, clipping and calibration limitations (apply to the accepted width as well).**
