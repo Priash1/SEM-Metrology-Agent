@@ -85,9 +85,9 @@ def _overview(image: np.ndarray, pixel: float, regions: list[dict], limits: np.n
         y_pos = 0.748 - i * 0.105
         fig.text(0.80, y_pos, name, size=10, color=_MUTED)
         fig.text(0.80, y_pos - 0.043, value, size=13, color=_INK, weight="bold")
-    fig.text(0.80, 0.30, f"{len(regions)} candidate regions", color=_INK, weight="bold", size=10)
+    fig.text(0.80, 0.30, f"Candidate regions   {len(regions)}", color=_INK, weight="bold", size=10)
     fig.text(
-        0.80, 0.26, "Angles run clockwise from\nthe image x-axis.\n\nThe search period guides\nregion selection. See the\nprofile plot for validated\nmeasurements.",
+        0.80, 0.26, "Angles run clockwise from\nthe image x-axis.\n\nThe search period guides\nregion selection. See the\nprofile plot for accepted\nand rejected estimates.",
         color=_MUTED, size=9.5, va="top", linespacing=1.35,
     )
     return fig

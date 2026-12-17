@@ -1,2 +1,6 @@
 -r requirements.txt
+# Official client. Previous session verified the installed 0.3.0 matches upstream commit 312fc7e.
 semtwin @ git+https://github.com/daguiam/semtwin-hackathon
+# Optional Claude advisor (the pipeline runs without it).
+anthropic>=2.21,<3
+pydantic>=2.5,<3

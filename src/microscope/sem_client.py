@@ -11,6 +11,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from src.microscope.guard import SafetyViolation, install_guard
 from src.microscope.image_acquisition import Frame
 
 if TYPE_CHECKING:
@@ -26,7 +27,7 @@ def _protect(operation: str) -> Iterator[None]:
     """Avoid logging raw exceptions, which can include headers or server text."""
     try:
         yield
-    except SEMClientError:
+    except (SEMClientError, SafetyViolation):
         raise
     except Exception as exc:  # noqa: BLE001 - shield all third-party exception payloads
         status = getattr(exc, "status", None)
@@ -89,7 +90,12 @@ def _connect(url: str, key: str) -> Client:
             or address.fragment
         ):
             raise SEMClientError("Set SEMTWIN_URL to the HTTPS server base URL.")
-        return PatientClient(url, key, timeout=600.0)
+        client = PatientClient(url, key, timeout=600.0)
+    # Every real client sends HTTP through the sandbox allowlist transport.
+    # (Test doubles without an httpx client make no network requests.)
+    if hasattr(client, "http"):
+        client._guard = install_guard(client)
+    return client
 
 
 def _redact(value: Any, secret: str) -> Any:

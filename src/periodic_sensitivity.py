@@ -102,10 +102,17 @@ def _analyze(image: np.ndarray, roi: ROI) -> dict:
     return analyze_periodic(image, roi=roi)
 
 
-def _estimates(case: _Case) -> Iterator[tuple[str, str, float | None, str, str | None]]:
+def _estimates(case: _Case, *, baseline: dict | None = None, polarity: str = "bright") -> Iterator[tuple[str, str, float | None, str, str | None]]:
     """Separate individual method diagnostics from validated measurements."""
     try:
-        result = _analyze(case.image, case.roi)
+        if case.name == "baseline" and baseline is not None:
+            result = baseline
+        elif polarity == "dark":
+            from src.measurement.periodic import analyze_periodic
+
+            result = analyze_periodic(case.image, roi=case.roi, polarity=polarity)
+        else:
+            result = _analyze(case.image, case.roi)
     except ValueError as exc:
         for method in METHODS:
             for metric in METRICS:
@@ -127,7 +134,8 @@ def _estimates(case: _Case) -> Iterator[tuple[str, str, float | None, str, str |
 
 
 def evaluate_sensitivity(
-    image: np.ndarray, pixel_size_m: float, roi: tuple[int, int, int, int]
+    image: np.ndarray, pixel_size_m: float, roi: tuple[int, int, int, int],
+    *, reference: dict | None = None, polarity: str = "bright"
 ) -> list[dict]:
     """Return one flat record per case, method and metric, ready for JSON or CSV.
 
@@ -146,7 +154,7 @@ def evaluate_sensitivity(
     references: dict[tuple[str, str], float | None] = {}
     rows = []
     for case in _cases(image, pitch, (x, y, w, h)):
-        for method, metric, pixels, status, reason in _estimates(case):
+        for method, metric, pixels, status, reason in _estimates(case, baseline=reference, polarity=polarity):
             metres = pixels_to_meters(pixels, case.pixel_size_m) if pixels is not None else None
             if case.name == "baseline":
                 references[method, metric] = metres
